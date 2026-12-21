@@ -8,7 +8,11 @@
   </head>
   <body data-mode="split">
     <div id="app" class="app">
-      <section id="source" class="source" aria-label="LaTeX source"></section>
+      <section id="source" class="source" aria-label="LaTeX source">
+        <button type="button" id="copilot" hidden title="GitHub Copilot" aria-pressed="false" disabled>
+          <span aria-hidden="true"></span>Copilot
+        </button>
+      </section>
       <div id="divider" class="divider" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize"></div>
       <section class="preview" aria-label="PDF preview">
         <header class="toolbar">

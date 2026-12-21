@@ -21,6 +21,7 @@ import {
 } from './vendor/codemirror.mjs'
 import { latexCompletions } from './completions.js'
 import { latexTools } from './latex-tools.js'
+import { inlineCopilot } from './inline-copilot.js'
 
 /** Dark when Orca says so, else judged by the frame background Orca painted. */
 function isDark() {
@@ -128,20 +129,26 @@ const flashField = StateField.define({
 export function createSourceEditor(parent, { text, readOnly, onChange, getProject, onDoubleClick }) {
   const themeSlot = new Compartment()
   const readOnlySlot = new Compartment()
+  const copilotSlot = new Compartment()
+  let localSession = null
+  let configVersion = 0
   let applyingOutside = false
   const tools = latexTools(getProject)
+  // CodeMirror matches pending results by provider identity across transactions.
+  const autocomplete = latexCompletions(getProject)
 
   const view = new EditorView({
     parent,
     state: EditorState.create({
       doc: text,
       extensions: [
+        copilotSlot.of([]),
         basicSetup,
         keymap.of([indentWithTab]),
         indentUnit.of('  '),
         StreamLanguage.define(stex),
         EditorView.lineWrapping,
-        EditorState.languageData.of(() => [{ autocomplete: latexCompletions(getProject) }]),
+        EditorState.languageData.of(() => [{ autocomplete }]),
         flashField,
         tools.extensions,
         EditorView.domEventHandlers({
@@ -165,7 +172,22 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
     view.dispatch({ effects: themeSlot.reconfigure([chrome(isDark()), highlight(isDark())]) })
   })
 
+  async function configureCopilot() {
+    const version = ++configVersion
+    const enabled = localSession && !view.state.readOnly && (await orca.settings.get('copilotEnabled').catch(() => false))
+    if (version !== configVersion) return
+    const extension = enabled === true ? inlineCopilot(localSession) : []
+    view.dispatch({ effects: copilotSlot.reconfigure(extension) })
+  }
+  orca.settings.onDidChange(({ key }) => {
+    if (key === 'copilotEnabled') void configureCopilot()
+  })
+
   return {
+    setCopilotSession(sessionId) {
+      localSession = sessionId
+      void configureCopilot()
+    },
     focus: () => view.focus(),
     hasFocus: () => view.hasFocus,
     /** Takes text that changed outside this editor, replacing only what differs so the cursor stays. */
@@ -189,6 +211,7 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
     },
     setReadOnly(value) {
       view.dispatch({ effects: readOnlySlot.reconfigure([EditorState.readOnly.of(value), EditorView.editable.of(!value)]) })
+      void configureCopilot()
     },
     goToLine(line) {
       const target = view.state.doc.line(Math.min(Math.max(1, line), view.state.doc.lines))

@@ -218,6 +218,7 @@ async function attach(choice) {
       return false
     }
     app.sessionId = answer.sessionId
+    app.editor?.setCopilotSession(answer.local ? answer.sessionId : null)
     const firstAttach = !app.file
     app.file = answer.file
     if (firstAttach) restorePlace()

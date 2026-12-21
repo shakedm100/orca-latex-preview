@@ -37,6 +37,27 @@ body[data-mode='split'] .app { grid-template-columns: var(--split, 50%) 5px minm
 .preview { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 
 /* ---- CodeMirror */
+.source:has(#copilot:not([hidden])) { position: relative; }
+#copilot:not([hidden]) ~ .cm-editor .cm-scroller { padding-bottom: 28px; }
+.source .cm-copilot-ghost {
+  color: color-mix(in srgb, var(--fg) 51%, var(--bg));
+  font-style: italic;
+  white-space: pre-wrap;
+  pointer-events: none;
+  user-select: none;
+}
+#copilot {
+  position: absolute; bottom: 4px; right: 14px; z-index: 2;
+  display: inline-flex; align-items: center; gap: 6px;
+  font: 11px/18px system-ui; padding: 1px 7px; color: var(--muted);
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg);
+}
+#copilot:not(:disabled):hover { background: var(--accent); color: var(--fg); cursor: pointer; }
+#copilot span { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+#copilot[data-state="signed-in"] span { background: var(--ok); }
+#copilot[data-state="busy"] span { background: var(--primary); }
+#copilot[data-state="error"] span, #copilot[data-state="signed-out"] span,
+#copilot[data-state="missing"] span, #copilot[data-state="no-access"] span { background: var(--warn); }
 .source .cm-editor { height: 100%; font-size: 13.5px; }
 .source .cm-editor.cm-focused { outline: none; }
 .source .cm-scroller { font-family: var(--mono); line-height: 1.55; }

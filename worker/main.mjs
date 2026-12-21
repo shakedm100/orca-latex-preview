@@ -10,6 +10,7 @@ import { watch } from 'node:fs'
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { registerCopilot } from './copilot.mjs'
 import { compileDocument, GENERATED } from './compile.mjs'
 import { inputsDigest } from './inputs.mjs'
 import { createPreambleCache } from './preamble.mjs'
@@ -18,6 +19,8 @@ import { scanProject } from './project.mjs'
 import { createRemoteMirror, listEnvironmentWorkspaces, pruneStaleCopies, sshTargetId } from './remote.mjs'
 import { createSynctex, samePath } from './synctex.mjs'
 import { detectTools } from './tools.mjs'
+
+let copilot
 
 const CHUNK_BYTES = 600 * 1024 // 800 KiB of base64, inside the 1 MiB answer limit.
 const MAX_CHAINED_REBUILDS = 3
@@ -55,8 +58,9 @@ export default async function activate(orca) {
 
   /** @type {Map<string, any>} main document path -> build */
   const builds = new Map()
-  /** @type {Map<string, any>} session id -> { id, file, build, lastSeen } */
+  /** @type {Map<string, any>} session id -> { id, panelId, file, build, lastSeen } */
   const sessions = new Map()
+  copilot = registerCopilot(orca, sessions)
   let pdfRev = 0
   const preambleCache = createPreambleCache()
   const remote = createRemoteMirror({ cacheRoot: CACHE_ROOT, log: (message) => orca.log(message) })
@@ -610,6 +614,7 @@ export default async function activate(orca) {
   }
 
   function detach(session) {
+    copilot.close(session.id)
     sessions.delete(session.id)
     const build = session.build
     build.sessions.delete(session.id)
@@ -670,7 +675,7 @@ export default async function activate(orca) {
     return { ok: true }
   })
 
-  orca.panels.handle('latex.attach', async (input) => {
+  orca.panels.handle('latex.attach', async (input, { panel } = {}) => {
     const { path: chosen, workspaceId } = input
     const text = takeText(input)
     let file
@@ -687,7 +692,7 @@ export default async function activate(orca) {
     }
     const root = await resolveRoot(file, workspace?.path)
     const build = await getBuild(root, workspace)
-    const session = { id: randomUUID(), file, build, lastSeen: Date.now() }
+    const session = { id: randomUUID(), panelId: panel?.id, file, build, lastSeen: Date.now() }
     sessions.set(session.id, session)
     build.sessions.add(session.id)
     const edited = typeof text === 'string' ? await setOverlay(build, file, text) : false
@@ -702,6 +707,7 @@ export default async function activate(orca) {
     for (const [key, jump] of pendingJumps) if (Date.now() - jump.at > JUMP_TTL_MS) pendingJumps.delete(key)
     return {
       sessionId: session.id,
+      local: !!workspace && !workspace.remote,
       file,
       rel: workspace ? path.relative(workspace.path, file) : path.basename(file),
       relToRoot: path.relative(path.dirname(root), file).split(path.sep).join('/'),
@@ -857,4 +863,6 @@ export default async function activate(orca) {
   }))
 }
 
-export function deactivate() {}
+export function deactivate() {
+  copilot?.dispose()
+}
