@@ -74,6 +74,26 @@ Both compile with the TeX installation on your machine.
   captions, but not math, commands or comments.
 - **LaTeX colors** for commands, environment names, arguments and comments, in light and dark.
 
+## Optional GitHub Copilot suggestions
+
+Turn on **GitHub Copilot inline suggestions** in the plugin settings to use your Copilot
+subscription in **Editor | PDF**. This works in writable documents matched to a local workspace.
+It starts GitHub's [Copilot language server](https://github.com/github/copilot-language-server-release)
+from Orca's PATH or an existing [Orca Autocomplete](https://github.com/actus7/orca-autocomplete)
+installation. Sign in through a client of that server, such as Orca Autocomplete. The server
+manages your GitHub credentials. Click the Copilot button in the source pane to retry after setup.
+
+- Pause while typing or press `Alt+\` for a suggestion. Press Tab to insert it or Esc to dismiss.
+  The LaTeX completion menu and snippet fields take priority.
+- Accept a word with Ctrl+Right or a line with Ctrl+Alt+Right (Cmd instead of Ctrl on macOS).
+  Click **Copilot** to pause or resume suggestions in this tab.
+- Only accepted text becomes part of the document and triggers a rebuild.
+
+When enabled, the plugin sends up to 6,000 characters before and 2,000 after the cursor
+to GitHub through the server under a random `.tex` name. It also reports when suggestions
+are shown or accepted. Some likely keys and tokens are filtered locally. Keep this off for
+documents you cannot share with GitHub.
+
 ## How the plugin finds the file
 
 Orca gives plugin editors the text of a document but never its path. To compile, the plugin
@@ -161,6 +181,7 @@ the system's TeX; the view says so and suggests TinyTeX in your home folder.
 | --- | --- | --- |
 | TeX engine | Auto | Auto, pdfLaTeX, XeLaTeX or LuaLaTeX |
 | Use latexmk when installed | on | |
+| GitHub Copilot inline suggestions | off | Share text near the cursor with GitHub for suggestions in the split view |
 | Compile as you type | on | Off means only the Recompile button builds |
 | Delay before compiling | 400 ms | Pause after the last change |
 | Output folder | empty | Relative to the main file; empty uses Orca's cache |
@@ -217,3 +238,7 @@ Linux, macOS and Windows, and builds the test project with TeX Live on Ubuntu.
 ## License
 
 MIT. pdf.js is Apache-2.0; CodeMirror is MIT.
+
+The Copilot integration adapts server discovery, JSON-RPC, completion handling and sensitive
+text checks from [orca-autocomplete](https://github.com/actus7/orca-autocomplete/tree/bb1a8cfb7832864212bd067264fdb09e10e4a52f)
+under its [MIT license](LICENSE.autocomplete).
