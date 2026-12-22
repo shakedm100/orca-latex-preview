@@ -3,6 +3,7 @@ window.__pluginStarted = true
 // orca.document.session(), edits it in the split view, and sends its text to the plugin worker,
 // which compiles it (unsaved edits included) and returns the PDF.
 import { createViewer } from './viewer.js'
+import { followDisk, splitSession } from './text-sync.js'
 
 const MODE = document.body.dataset.mode // 'pdf' | 'split'
 const $ = (id) => document.getElementById(id)
@@ -68,7 +69,7 @@ let sending = Promise.resolve()
 function sendText() {
   const run = sending.then(async () => {
     if (!app.sessionId) return
-    await request('latex.update', await withText({ sessionId: app.sessionId }, app.doc.value))
+    await request('latex.update', await withText({ sessionId: app.sessionId }, app.text))
   })
   sending = run.catch(() => {})
   return run
@@ -89,6 +90,8 @@ const viewer = createViewer({
 
 const app = {
   doc: null, // Orca document session
+  text: '', // visible source, including a disk change still in transit from Orca
+  followDisk: null,
   sessionId: null,
   attaching: null,
   file: null,
@@ -124,6 +127,24 @@ function showBanner(message) {
   banner.className = 'banner'
   banner.textContent = message
   els.viewer.prepend(banner)
+}
+
+// Preserve a pending keystroke that overlaps an outside replacement before Orca has
+// accepted it. Ordinary conflicts after acceptance use Orca's own Compare dialog.
+function recoverDraft(text) {
+  const box = document.createElement('details')
+  box.className = 'recovered-draft'
+  const title = document.createElement('summary')
+  title.textContent = 'Overlapping edits. The file changed before your edit arrived. View your unsent text'
+  const draft = document.createElement('textarea')
+  draft.readOnly = true
+  draft.value = text
+  draft.setAttribute('aria-label', 'Unsent LaTeX draft')
+  const close = document.createElement('button')
+  close.textContent = 'Dismiss'
+  close.onclick = () => box.remove()
+  box.append(title, draft, close)
+  els.status.closest('.preview').prepend(box)
 }
 
 function setStatus(kind, text, title = '') {
@@ -211,7 +232,8 @@ async function attach(choice) {
   if (app.attaching) return app.attaching
   app.attaching = (async () => {
     setStatus('compiling', 'Finding this file in your workspaces…')
-    const input = await withText({ ...choice }, app.doc.value)
+    const initial = app.text
+    const input = await withText({ ...choice }, initial)
     const answer = await request('latex.attach', input, 120000)
     if (!answer.sessionId) {
       showChoices(answer.candidates, answer.problems)
@@ -219,6 +241,20 @@ async function attach(choice) {
     }
     app.sessionId = answer.sessionId
     const firstAttach = !app.file
+    if (!firstAttach) {
+      app.shownRev = app.loadingRev = 0
+      app.projectKey = null
+    }
+    app.followDisk = answer.followsDisk ? followDisk(initial,
+      (rev, offset) => request('latex.source', { sessionId: answer.sessionId, rev, offset }),
+      () => app.text,
+      (text) => {
+        if (app.closed || app.sessionId !== answer.sessionId) return
+        app.text = text
+        app.editor.replace(text)
+        scheduleProjectRefresh()
+      }) : null
+    if (initial !== app.text) textChanged()
     app.file = answer.file
     if (firstAttach) restorePlace()
     app.relToRoot = answer.relToRoot
@@ -265,7 +301,11 @@ function showChoices(candidates, problems = []) {
 async function poll() {
   while (!app.closed && app.sessionId) {
     try {
-      const state = await request('latex.wait', { sessionId: app.sessionId, since: app.since }, 60000)
+      const sessionId = app.sessionId
+      const state = await request('latex.wait', { sessionId, since: app.since }, 60000)
+      if (app.closed || app.sessionId !== sessionId) return
+      await app.followDisk?.(state.sourceRev)
+      if (app.closed || app.sessionId !== sessionId) return
       if (app.lostContact) {
         app.lostContact = false
         showBanner('')
@@ -843,7 +883,8 @@ async function start() {
   if (MODE === 'split') {
     app.applySplit = setupDivider()
     const { createSourceEditor } = await import('./source-editor.js')
-    app.doc = await orca.document.session({ debounceMs: 200 })
+    app.doc = await splitSession(orca.document, recoverDraft)
+    app.text = app.doc.value
     app.editor = createSourceEditor(els.source, {
       text: app.doc.value,
       readOnly: app.doc.readOnly,
@@ -851,18 +892,25 @@ async function start() {
       // Double-click a word: it is selected as usual, and the PDF shows where that line went.
       onDoubleClick: (line) => void syncForward(app.relToRoot, line),
       onChange: (text) => {
+        app.text = text
         app.doc.change(text)
         textChanged()
       }
     })
     app.doc.onReplace((text) => {
+      if (app.text === text) return
+      app.text = text
       app.editor.replace(text)
       textChanged()
     })
     requestAnimationFrame(() => app.editor.focus())
   } else {
     app.doc = await orca.document.session()
-    app.doc.onReplace(() => textChanged())
+    app.text = app.doc.value
+    app.doc.onReplace((text) => {
+      app.text = text
+      textChanged()
+    })
   }
   trackPlace()
   if (await attach()) void poll()

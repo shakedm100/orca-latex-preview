@@ -81,6 +81,13 @@ needs the folder, so it compares the text with the `.tex` files of your workspac
 takes the matching file (or, for a buffer with unsaved edits, the clearly most similar one). When
 it cannot tell, it lists the candidates and asks.
 
+In **Editor | PDF**, a local source file that matches the editor when opened is also watched
+directly. If another tool replaces the file, a clean source pane follows the change even
+when Orca is slow to report it. With automatic compilation on, the PDF rebuilds too.
+Edits on separate lines can be merged when Orca delivers a change. Overlapping edits need
+review in Orca. If a keystroke was still pending, copy the unsent draft from the preview
+before closing the tab.
+
 ### Workspaces on SSH hosts
 
 The build always runs on this machine, with its TeX. For a workspace on an SSH host, the plugin

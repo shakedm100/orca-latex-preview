@@ -18,6 +18,7 @@ import { scanProject } from './project.mjs'
 import { createRemoteMirror, listEnvironmentWorkspaces, pruneStaleCopies, sshTargetId } from './remote.mjs'
 import { createSynctex, samePath } from './synctex.mjs'
 import { detectTools } from './tools.mjs'
+import { watchSource } from './source-watch.mjs'
 
 const CHUNK_BYTES = 600 * 1024 // 800 KiB of base64, inside the 1 MiB answer limit.
 const MAX_CHAINED_REBUILDS = 3
@@ -563,6 +564,16 @@ export default async function activate(orca) {
     return true
   }
 
+  async function rebuildForDiskChange(build, name) {
+    if (!(await setting('autoCompile', true))) return
+    if (build.compiling) {
+      build.queued = true
+      return
+    }
+    build.trigger = `changed on disk: ${name}`
+    scheduleBuild(build, Number(await setting('debounceMs', 400)))
+  }
+
   function startWatching(build) {
     const onChange = async (_event, filename) => {
       const name = filename ? String(filename) : ''
@@ -571,6 +582,15 @@ export default async function activate(orca) {
       // often reported twice (a rename, then a change), and both reports can be read at once, so
       // the checks run after the read: the second one finds the text just saved, already built.
       const full = path.resolve(build.projectDir, name)
+      let watched = false
+      for (const id of build.sessions) {
+        const session = sessions.get(id)
+        if (session?.file === full && session.source) {
+          session.source.check()
+          watched = true
+        }
+      }
+      if (watched) return
       if (build.overlays.has(full) || build.saved.has(full)) {
         const disk = await readFile(full, 'utf8').catch(() => null)
         if (build.overlays.has(full) && disk === build.overlays.get(full)) {
@@ -583,13 +603,7 @@ export default async function activate(orca) {
         if (!build.overlays.has(full) && disk !== null && disk === build.saved.get(full)) return
         build.saved.delete(full)
       }
-      if (!(await setting('autoCompile', true))) return
-      if (build.compiling) {
-        build.queued = true
-        return
-      }
-      build.trigger = `changed on disk: ${name}`
-      scheduleBuild(build, Number(await setting('debounceMs', 400)))
+      await rebuildForDiskChange(build, name)
     }
     try {
       build.watcher = watch(build.projectDir, { recursive: true }, onChange)
@@ -610,6 +624,7 @@ export default async function activate(orca) {
   }
 
   function detach(session) {
+    session.source?.close()
     sessions.delete(session.id)
     const build = session.build
     build.sessions.delete(session.id)
@@ -670,7 +685,7 @@ export default async function activate(orca) {
     return { ok: true }
   })
 
-  orca.panels.handle('latex.attach', async (input) => {
+  orca.panels.handle('latex.attach', async (input, { panel } = {}) => {
     const { path: chosen, workspaceId } = input
     const text = takeText(input)
     let file
@@ -691,6 +706,18 @@ export default async function activate(orca) {
     sessions.set(session.id, session)
     build.sessions.add(session.id)
     const edited = typeof text === 'string' ? await setOverlay(build, file, text) : false
+    // Never replace a draft based on a fuzzy file match. Only the originating editor can
+    // fetch a subsequent revision of a file that matched its entire buffer on attachment.
+    if (panel?.surface === 'editor' && panel.contributionId === 'split' && workspace && !workspace.remote &&
+        file.startsWith(workspace.path + path.sep) && typeof text === 'string' && !build.overlays.has(file)) {
+      session.panelId = panel.id
+      session.source = watchSource(file, text, (disk) => {
+        const saved = build.overlays.get(file) === disk
+        if (saved) build.overlays.delete(file)
+        changed(build)
+        if (!saved) void rebuildForDiskChange(build, path.relative(build.projectDir, file))
+      })
+    }
     // A second view opening while the first build runs waits for that build.
     if ((!build.result && !build.compiling) || edited) {
       build.trigger = `opened ${path.basename(file)}`
@@ -702,12 +729,19 @@ export default async function activate(orca) {
     for (const [key, jump] of pendingJumps) if (Date.now() - jump.at > JUMP_TTL_MS) pendingJumps.delete(key)
     return {
       sessionId: session.id,
+      followsDisk: !!session.source,
       file,
       rel: workspace ? path.relative(workspace.path, file) : path.basename(file),
       relToRoot: path.relative(path.dirname(root), file).split(path.sep).join('/'),
       state: snapshot(build),
       jump: pending && Date.now() - pending.at < JUMP_TTL_MS ? { line: pending.line } : null
     }
+  })
+
+  orca.panels.handle('latex.source', ({ sessionId, rev, offset }, { panel }) => {
+    const session = sessionOf(sessionId)
+    if (session.panelId !== panel.id || panel.surface !== 'editor' || panel.contributionId !== 'split') return null
+    return session.source?.part(rev, offset) ?? null
   })
 
   orca.panels.handle('latex.update', async (input) => {
@@ -740,6 +774,7 @@ export default async function activate(orca) {
     }
     session.lastSeen = Date.now()
     const state = snapshot(build)
+    if (session.source) state.sourceRev = session.source.rev
     if (session.jump) {
       state.jump = session.jump
       session.jump = null

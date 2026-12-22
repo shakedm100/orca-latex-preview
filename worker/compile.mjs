@@ -246,7 +246,12 @@ async function compileOnce(options, format) {
     pdfMtime = info.mtimeMs
     pdfSize = info.size
   }
-  const produced = pdfMtime > 0 && pdfMtime >= before && pdfSize > 0
+  // A failed engine can leave the last PDF in place with a truncated log and no parsed
+  // error. Keep that preview on screen, but never report it as a successful refresh.
+  const produced = pdfMtime > before && pdfSize > 0
+  if (!produced && before && !issues.some((issue) => issue.severity === 'error')) {
+    issues.unshift({ severity: 'error', file: null, line: null, message: 'No new PDF was produced. The previous preview is still shown.' })
+  }
   const errors = issues.filter((issue) => issue.severity === 'error').length
   return {
     ok: produced && errors === 0,
