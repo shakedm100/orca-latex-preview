@@ -29,10 +29,10 @@ export function watchSource(file, initial, onChange) {
         if (stopped || generation !== current) return
         if (before.size !== content.length || before.mtimeMs !== after.mtimeMs) return check()
         const next = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(content)
-        if (next === text) return
+        // A document opened with edits has no baseline until its first matching save.
+        if (next === text || onChange(next) === false) return
         text = next
         rev++
-        onChange(text)
       } catch {
         // Missing during replacement, unreadable or no longer a text file. Keep the last view.
       } finally {
@@ -48,7 +48,7 @@ export function watchSource(file, initial, onChange) {
     check,
     get rev() { return rev },
     part(version, offset) {
-      if (version !== rev || !Number.isInteger(offset) || offset < 0 || offset > text.length) return null
+      if (text === null || version !== rev || !Number.isInteger(offset) || offset < 0 || offset > text.length) return null
       return { text: text.slice(offset, offset + CHARS), length: text.length }
     },
     close() {

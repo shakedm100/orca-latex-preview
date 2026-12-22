@@ -127,8 +127,16 @@ button.primary svg { fill: currentColor; stroke: none; }
 .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 24px; gap: 4px; }
 .empty .title { font-size: 13px; font-weight: 600; margin: 0; }
 .empty p { margin: 0; max-width: 340px; }
-.empty .choices { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; width: min(420px, 100%); }
-.empty .choices button { height: auto; min-height: 26px; padding: 4px 10px; justify-content: flex-start; text-align: left; font-family: var(--mono); font-size: 11px; white-space: normal; word-break: break-all; }
+.empty:has(.choices) { overflow: auto; justify-content: safe center; padding: 14px; }
+.empty .choices { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; width: min(480px, 100%); min-height: 120px; }
+.choices select, .choices input { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); min-width: 0; padding: 5px 7px; }
+.choices select { width: 100%; flex-shrink: 0; }
+.choices .path-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.choices input { flex: 1 1 160px; }
+.choices [role="alert"] { color: var(--danger); overflow-wrap: anywhere; }
+.choices [role="alert"]:empty { display: none; }
+.choices .file-list { display: grid; gap: 4px; max-height: 45vh; min-height: 30px; overflow: auto; }
+.choices .file-list button { height: auto; min-height: 26px; padding: 4px 10px; justify-content: flex-start; text-align: left; font-family: var(--mono); font-size: 11px; white-space: normal; word-break: break-all; }
 .banner { position: sticky; top: 0; z-index: 2; margin: 0; padding: 6px 10px; background: color-mix(in srgb, var(--danger) 14%, var(--bg)); border-bottom: 1px solid var(--border); }
 
 /* ---- SyncTeX marks, outline, words */

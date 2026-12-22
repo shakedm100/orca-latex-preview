@@ -78,11 +78,17 @@ Both compile with the TeX installation on your machine.
 
 Orca gives plugin editors the text of a document but never its path. To compile, the plugin
 needs the folder, so it compares the text with the `.tex` files of your workspaces and
-takes the matching file (or, for a buffer with unsaved edits, the clearly most similar one). When
-it cannot tell, it lists the candidates and asks.
+uses a unique match or a clear winner for a draft. For a heavily edited chapter, a unique
+section heading and `\label` plus shared prose can identify the top match in the focused
+local workspace.
 
-In **Editor | PDF**, a local source file that matches the editor when opened is also watched
-directly. If another tool replaces the file, a clean source pane follows the change even
+If the file is unclear, choose its workspace and search the indexed files by name. Search
+treats hyphens and underscores alike. Check the displayed path before selecting a match.
+**Rescan** refreshes the index. To use a file outside the scan depth, enter its path relative
+to the selected workspace, or an absolute path within that local workspace.
+
+**Editor | PDF** directly watches a local source once its text matches the editor, either
+at open or after saving a draft. If another tool replaces the file, a clean source pane follows the change even
 when Orca is slow to report it. With automatic compilation on, the PDF rebuilds too.
 Edits on separate lines can be merged when Orca delivers a change. Overlapping edits need
 review in Orca. If a keystroke was still pending, copy the unsent draft from the preview
