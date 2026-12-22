@@ -12,6 +12,7 @@ import {
   oneDarkHighlightStyle,
   StateEffect,
   StateField,
+  Transaction,
   Decoration,
   StreamLanguage,
   stex,
@@ -182,7 +183,10 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
       }
       applyingOutside = true
       try {
-        view.dispatch({ changes: { from: start, to: endCurrent, insert: next.slice(start, endNext) } })
+        view.dispatch({
+          changes: { from: start, to: endCurrent, insert: next.slice(start, endNext) },
+          annotations: Transaction.addToHistory.of(false)
+        })
       } finally {
         applyingOutside = false
       }

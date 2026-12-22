@@ -7,7 +7,7 @@
 // is copied into the cache first (remote.mjs) and built from that copy.
 import { createHash, randomUUID } from 'node:crypto'
 import { watch } from 'node:fs'
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { compileDocument, GENERATED } from './compile.mjs'
@@ -18,6 +18,7 @@ import { scanProject } from './project.mjs'
 import { createRemoteMirror, listEnvironmentWorkspaces, pruneStaleCopies, sshTargetId } from './remote.mjs'
 import { createSynctex, samePath } from './synctex.mjs'
 import { detectTools } from './tools.mjs'
+import { watchSource } from './source-watch.mjs'
 
 const CHUNK_BYTES = 600 * 1024 // 800 KiB of base64, inside the 1 MiB answer limit.
 const MAX_CHAINED_REBUILDS = 3
@@ -107,10 +108,12 @@ export default async function activate(orca) {
         })
       }
     }
-    let focused = null
-    if (context) {
-      const byName = usable.filter((workspace) => workspace.name === context.displayName)
-      focused = byName.find((workspace) => !context.branch || workspace.branch === context.branch) ?? byName[0] ?? null
+    let focused = context?.workspaceId ? usable.find((entry) => entry.id === context.workspaceId) : null
+    if (!focused && context) {
+      const named = usable.filter((entry) => entry.name === context.displayName)
+      const matching = named.filter((entry) => !context.branch || entry.branch === context.branch)
+      if (matching.length === 1) focused = matching[0]
+      else if (named.length === 1) focused = named[0]
     }
     // The focused workspace first, then this machine's, then remote ones.
     const rank = (workspace) => (workspace === focused ? 0 : workspace.remote ? 2 : 1)
@@ -124,9 +127,9 @@ export default async function activate(orca) {
   }
 
   const indexCache = new Map() // workspace path -> { at, files, dirs }
-  async function texIndex(workspace) {
+  async function texIndex(workspace, refresh = false) {
     const cached = indexCache.get(workspace.path)
-    if (cached && Date.now() - cached.at < INDEX_TTL_MS) return cached
+    if (!refresh && cached && Date.now() - cached.at < INDEX_TTL_MS) return cached
     if (workspace.remote) await syncRemote(workspace, 'tex')
     const { docs, dirs } = await scanTex(workspace.path, true)
     const entry = { at: Date.now(), files: docs.map((doc) => doc.path), dirs }
@@ -134,33 +137,45 @@ export default async function activate(orca) {
     return entry
   }
 
-  /** Lines shared between two texts, as a fraction of the longer one. */
-  function similarity(a, b) {
-    const left = a.split('\n')
+  /** Lines shared as a fraction of the longer text. A common wrapper alone is ambiguous. */
+  function similarity(left, content) {
+    const lines = content.split(/\r?\n/)
     const right = new Map()
-    for (const line of b.split('\n')) right.set(line, (right.get(line) ?? 0) + 1)
+    for (const line of lines) right.set(line, (right.get(line) ?? 0) + 1)
     let shared = 0
+    let specific = false
+    let sharedProse = false
     for (const line of left) {
       const count = right.get(line)
-      if (count) {
-        shared += 1
-        right.set(line, count - 1)
+      if (!count) continue
+      shared++
+      right.set(line, count - 1)
+      const trimmed = line.trim()
+      if (trimmed && !/^(?:%|\\(?:documentclass|usepackage|(?:begin|end)\{document\}))/.test(trimmed)) {
+        specific = true
+        if (trimmed.length >= 60 && !trimmed.startsWith('\\')) sharedProse = true
       }
     }
-    return shared / Math.max(left.length, b.split('\n').length, 1)
+    return { score: specific ? shared / Math.max(left.length, lines.length) : 0, sharedProse }
   }
 
+  // Editing prose changes many whole lines. A labelled section often survives those edits.
+  const heading = (text) => /^[ \t]*\\(?:chapter|section|subsection)\*?\{[^{}\r\n]+\}\s*\\label\{[^{}\r\n]+\}/m.exec(text)?.[0]
+
   /** Finds the file whose content is `text`, or the files it most resembles. */
-  async function locate(text) {
+  async function locate(text, refresh) {
     const { focused, all } = await workspaces()
-    const size = Buffer.byteLength(text)
+    const seen = new Set()
     const exact = []
     const scored = []
+    const left = text.split(/\r?\n/)
+    const section = heading(text)
+    const labelled = []
     const problems = []
     const indexes = new Map()
     const index = (workspace) => {
       if (!indexes.has(workspace)) {
-        const read = texIndex(workspace).catch((error) => {
+        const read = texIndex(workspace, refresh || (workspace === focused && !workspace.remote)).catch((error) => {
           problems.push(`${workspace.name}: ${error.message}`)
           orca.log(`cannot read ${workspace.name} (${workspace.remote?.path ?? workspace.path}): ${error.message}`)
           return { files: [] }
@@ -174,6 +189,8 @@ export default async function activate(orca) {
       if (workspace.remote && workspace !== focused) for (const other of all) if (other.remote) void index(other)
       const { files } = await index(workspace)
       for (const file of files) {
+        if (seen.has(file)) continue
+        seen.add(file)
         let info
         try {
           info = await stat(file)
@@ -183,30 +200,66 @@ export default async function activate(orca) {
         if (info.size > 4 * 1024 * 1024) continue
         const content = await readFile(file, 'utf8').catch(() => null)
         if (content === null) continue
-        if (info.size === size && content === text) exact.push({ file, workspace })
-        else if (exact.length === 0) scored.push({ file, workspace, score: similarity(text, content) })
+        if (content === text) exact.push({ file, workspace })
+        else if (exact.length === 0) {
+          const entry = { file, workspace, ...similarity(left, content) }
+          scored.push(entry)
+          if (section && heading(content) === section) labelled.push(entry)
+        }
       }
       // The focused workspace is scanned first; an exact match there settles it.
       if (exact.length > 0 && workspace === focused) break
     }
-    const describe = ({ file, workspace }) => ({
-      path: file,
-      label: `${path.basename(workspace.remote?.path ?? workspace.path)}/${path.relative(workspace.path, file).split(path.sep).join('/')}`,
-      workspaceId: workspace.id
-    })
-    if (exact.length === 1) return { match: exact[0], candidates: [], problems }
-    if (exact.length > 1) {
-      const inFocus = exact.filter((entry) => entry.workspace === focused)
-      if (inFocus.length === 1) return { match: inFocus[0], candidates: [], problems }
-      return { match: null, candidates: exact.map(describe), problems }
+    // Keep replies small. The picker can fetch the entire index of any one workspace,
+    // including files with no lines in common with the current buffer.
+    function choices(entries) {
+      return {
+        sessionId: null,
+        workspaces: all.map((ws) => ({ id: ws.id, label: ws.remote ? `${ws.name} · ${ws.remote.path} (SSH)` : `${ws.name} · ${ws.path}` })),
+        preferred: exact[0]?.workspace.id ?? focused?.id ?? entries[0]?.workspace.id,
+        suggestions: entries.slice(0, 12).map((entry) => entry.file),
+        problems
+      }
     }
+    if (exact.length === 1) return { match: exact[0] }
+    if (exact.length > 1) return choices(exact)
     scored.sort((a, b) => b.score - a.score)
     const best = scored[0]
     // Unsaved edits: take a clear winner, otherwise let the person choose.
     if (best && best.score >= 0.6 && (!scored[1] || best.score - scored[1].score >= 0.15)) {
-      return { match: best, candidates: [], problems }
+      return { match: best }
     }
-    return { match: null, candidates: scored.filter((entry) => entry.score > 0.05).slice(0, 12).map(describe), problems }
+    // Require a unique heading and label, a shared long line, and the top score in focus.
+    if (labelled.length === 1 && labelled[0] === best && best.workspace === focused && !focused.remote &&
+        best.sharedProse && best.score > (scored[1]?.score ?? 0)) return { match: best }
+    return choices(scored)
+  }
+
+  orca.panels.handle('latex.files', async ({ workspaceId }) => {
+    const { all } = await workspaces()
+    const workspace = all.find((entry) => entry.id === workspaceId)
+    if (!workspace) throw coded('invalid_params', 'This workspace is no longer available.')
+    const { files } = await texIndex(workspace)
+    return files.map((file) => ({ path: file, label: path.relative(workspace.path, file).split(path.sep).join('/') }))
+  })
+
+  // A pasted relative path is relative to the selected workspace, never the worker's cwd.
+  async function selectedFile(chosen, workspaceId) {
+    const { all } = await workspaces()
+    const workspace = all.find((entry) => entry.id === workspaceId)
+    if (!workspace) throw coded('invalid_params', 'Choose a workspace first.')
+    if (typeof chosen !== 'string' || !/\.tex$/i.test(chosen)) throw coded('invalid_params', 'Choose a .tex file.')
+    const file = path.resolve(workspace.path, chosen)
+    const inside = (dir, target) => {
+      const rel = path.relative(dir, target)
+      return rel && !rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel)
+    }
+    if (!inside(workspace.path, file)) throw coded('invalid_params', 'Choose a file inside the selected workspace.')
+    const target = await realpath(file).catch(() => null)
+    if (!target || !/\.tex$/i.test(target) || !inside(await realpath(workspace.path), target) || !(await stat(target)).isFile()) {
+      throw coded('invalid_params', 'No regular .tex file at this path in the selected workspace.')
+    }
+    return { file, workspace }
   }
 
   async function workspaceFor(file, workspaceId) {
@@ -563,6 +616,16 @@ export default async function activate(orca) {
     return true
   }
 
+  async function rebuildForDiskChange(build, name) {
+    if (!(await setting('autoCompile', true))) return
+    if (build.compiling) {
+      build.queued = true
+      return
+    }
+    build.trigger = `changed on disk: ${name}`
+    scheduleBuild(build, Number(await setting('debounceMs', 400)))
+  }
+
   function startWatching(build) {
     const onChange = async (_event, filename) => {
       const name = filename ? String(filename) : ''
@@ -571,6 +634,15 @@ export default async function activate(orca) {
       // often reported twice (a rename, then a change), and both reports can be read at once, so
       // the checks run after the read: the second one finds the text just saved, already built.
       const full = path.resolve(build.projectDir, name)
+      let watched = false
+      for (const id of build.sessions) {
+        const session = sessions.get(id)
+        if (session?.file === full && session.source) {
+          session.source.check()
+          watched = true
+        }
+      }
+      if (watched) return
       if (build.overlays.has(full) || build.saved.has(full)) {
         const disk = await readFile(full, 'utf8').catch(() => null)
         if (build.overlays.has(full) && disk === build.overlays.get(full)) {
@@ -583,13 +655,7 @@ export default async function activate(orca) {
         if (!build.overlays.has(full) && disk !== null && disk === build.saved.get(full)) return
         build.saved.delete(full)
       }
-      if (!(await setting('autoCompile', true))) return
-      if (build.compiling) {
-        build.queued = true
-        return
-      }
-      build.trigger = `changed on disk: ${name}`
-      scheduleBuild(build, Number(await setting('debounceMs', 400)))
+      await rebuildForDiskChange(build, name)
     }
     try {
       build.watcher = watch(build.projectDir, { recursive: true }, onChange)
@@ -610,6 +676,7 @@ export default async function activate(orca) {
   }
 
   function detach(session) {
+    session.source?.close()
     sessions.delete(session.id)
     const build = session.build
     build.sessions.delete(session.id)
@@ -670,27 +737,43 @@ export default async function activate(orca) {
     return { ok: true }
   })
 
-  orca.panels.handle('latex.attach', async (input) => {
+  orca.panels.handle('latex.attach', async (input, { panel } = {}) => {
     const { path: chosen, workspaceId } = input
     const text = takeText(input)
-    let file
-    let workspace
+    let match
     if (chosen) {
-      file = path.resolve(chosen)
-      if (!file.toLowerCase().endsWith('.tex')) throw coded('invalid_params', 'Pick a .tex file.')
-      workspace = await workspaceFor(file, workspaceId)
-    } else {
-      const { match, candidates, problems } = await locate(String(text ?? ''))
-      if (!match) return { sessionId: null, candidates, problems }
-      file = match.file
-      workspace = match.workspace
+      try {
+        match = await selectedFile(chosen, workspaceId)
+      } catch (error) {
+        if (!input.resume) throw error
+      }
     }
+    if (!match) {
+      const result = await locate(String(text ?? ''), input.refresh === true)
+      if (!result.match) return result
+      match = result.match
+    }
+    const { file, workspace } = match
     const root = await resolveRoot(file, workspace?.path)
     const build = await getBuild(root, workspace)
     const session = { id: randomUUID(), file, build, lastSeen: Date.now() }
     sessions.set(session.id, session)
     build.sessions.add(session.id)
     const edited = typeof text === 'string' ? await setOverlay(build, file, text) : false
+    // A draft may have been open before attach. Wait for a matching save before following disk.
+    if (panel?.surface === 'editor' && panel.contributionId === 'split' && workspace && !workspace.remote &&
+        file.startsWith(workspace.path + path.sep) && typeof text === 'string') {
+      session.panelId = panel.id
+      session.awaitingSave = build.overlays.has(file)
+      session.source = watchSource(file, session.awaitingSave ? null : text, (disk) => {
+        const saved = build.overlays.get(file) === disk
+        if (session.awaitingSave && !saved && build.overlays.has(file)) return false
+        session.awaitingSave = false
+        if (saved) build.overlays.delete(file)
+        changed(build)
+        if (!saved) void rebuildForDiskChange(build, path.relative(build.projectDir, file))
+      })
+    }
     // A second view opening while the first build runs waits for that build.
     if ((!build.result && !build.compiling) || edited) {
       build.trigger = `opened ${path.basename(file)}`
@@ -702,6 +785,9 @@ export default async function activate(orca) {
     for (const [key, jump] of pendingJumps) if (Date.now() - jump.at > JUMP_TTL_MS) pendingJumps.delete(key)
     return {
       sessionId: session.id,
+      followsDisk: !!session.source,
+      awaitingSave: session.awaitingSave,
+      workspaceId: workspace.id,
       file,
       rel: workspace ? path.relative(workspace.path, file) : path.basename(file),
       relToRoot: path.relative(path.dirname(root), file).split(path.sep).join('/'),
@@ -710,11 +796,19 @@ export default async function activate(orca) {
     }
   })
 
+  orca.panels.handle('latex.source', ({ sessionId, rev, offset }, { panel }) => {
+    const session = sessionOf(sessionId)
+    if (!panel || session.awaitingSave || session.panelId !== panel.id || panel.surface !== 'editor' || panel.contributionId !== 'split') return null
+    return session.source?.part(rev, offset) ?? null
+  })
+
   orca.panels.handle('latex.update', async (input) => {
     const session = sessionOf(input.sessionId)
     const text = takeText(input)
     const build = session.build
-    if (await setOverlay(build, session.file, String(text))) {
+    const edited = await setOverlay(build, session.file, String(text))
+    if (session.awaitingSave && !build.overlays.has(session.file)) session.source.check()
+    if (edited) {
       if (await setting('autoCompile', true)) {
         build.trigger = `edited ${path.basename(session.file)}`
         if (build.compiling) build.queued = true
@@ -740,6 +834,7 @@ export default async function activate(orca) {
     }
     session.lastSeen = Date.now()
     const state = snapshot(build)
+    if (session.source && !session.awaitingSave) state.sourceRev = session.source.rev
     if (session.jump) {
       state.jump = session.jump
       session.jump = null

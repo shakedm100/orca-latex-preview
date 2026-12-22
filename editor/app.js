@@ -3,6 +3,7 @@ window.__pluginStarted = true
 // orca.document.session(), edits it in the split view, and sends its text to the plugin worker,
 // which compiles it (unsaved edits included) and returns the PDF.
 import { createViewer } from './viewer.js'
+import { followDisk, splitSession } from './text-sync.js'
 
 const MODE = document.body.dataset.mode // 'pdf' | 'split'
 const $ = (id) => document.getElementById(id)
@@ -68,7 +69,7 @@ let sending = Promise.resolve()
 function sendText() {
   const run = sending.then(async () => {
     if (!app.sessionId) return
-    await request('latex.update', await withText({ sessionId: app.sessionId }, app.doc.value))
+    await request('latex.update', await withText({ sessionId: app.sessionId }, app.text))
   })
   sending = run.catch(() => {})
   return run
@@ -89,9 +90,12 @@ const viewer = createViewer({
 
 const app = {
   doc: null, // Orca document session
+  text: '', // visible source, including a disk change still in transit from Orca
+  followDisk: null,
   sessionId: null,
   attaching: null,
   file: null,
+  workspaceId: null,
   relToRoot: null,
   state: null,
   since: 0,
@@ -124,6 +128,24 @@ function showBanner(message) {
   banner.className = 'banner'
   banner.textContent = message
   els.viewer.prepend(banner)
+}
+
+// Preserve a pending keystroke that overlaps an outside replacement before Orca has
+// accepted it. Ordinary conflicts after acceptance use Orca's own Compare dialog.
+function recoverDraft(text) {
+  const box = document.createElement('details')
+  box.className = 'recovered-draft'
+  const title = document.createElement('summary')
+  title.textContent = 'Overlapping edits. The file changed before your edit arrived. View your unsent text'
+  const draft = document.createElement('textarea')
+  draft.readOnly = true
+  draft.value = text
+  draft.setAttribute('aria-label', 'Unsent LaTeX draft')
+  const close = document.createElement('button')
+  close.textContent = 'Dismiss'
+  close.onclick = () => box.remove()
+  box.append(title, draft, close)
+  els.status.closest('.preview').prepend(box)
 }
 
 function setStatus(kind, text, title = '') {
@@ -208,17 +230,42 @@ function pruneStoredPlaces() {
 }
 
 async function attach(choice) {
-  if (app.attaching) return app.attaching
+  if (app.attaching || app.closed) return false
   app.attaching = (async () => {
     setStatus('compiling', 'Finding this file in your workspaces…')
-    const input = await withText({ ...choice }, app.doc.value)
+    // A worker restart keeps the same open document even if its text has changed.
+    if (!choice && app.file) choice = { path: app.file, workspaceId: app.workspaceId, resume: true }
+    const initial = app.text
+    const input = await withText({ ...choice }, initial)
     const answer = await request('latex.attach', input, 120000)
-    if (!answer.sessionId) {
-      showChoices(answer.candidates, answer.problems)
+    if (app.closed) {
+      if (answer.sessionId) void request('latex.detach', { sessionId: answer.sessionId }).catch(() => {})
       return false
     }
+    if (!answer.sessionId) {
+      showChoices(answer)
+      if (initial !== app.text) textChanged(true)
+      return false
+    }
+    if (viewer.hasDocument) els.empty.hidden = true
+    else setEmpty('Compiling…')
     app.sessionId = answer.sessionId
+    app.workspaceId = answer.workspaceId
     const firstAttach = !app.file
+    if (!firstAttach) {
+      app.shownRev = app.loadingRev = 0
+      app.projectKey = null
+    }
+    app.followDisk = answer.followsDisk ? followDisk(answer.awaitingSave ? null : initial,
+      (rev, offset) => request('latex.source', { sessionId: answer.sessionId, rev, offset }),
+      () => app.text,
+      (text) => {
+        if (app.closed || app.sessionId !== answer.sessionId) return
+        app.text = text
+        app.editor.replace(text)
+        scheduleProjectRefresh()
+      }) : null
+    if (initial !== app.text) textChanged()
     app.file = answer.file
     if (firstAttach) restorePlace()
     app.relToRoot = answer.relToRoot
@@ -231,41 +278,107 @@ async function attach(choice) {
     return await app.attaching
   } catch (error) {
     setStatus('failed', 'Could not start the preview')
-    showBanner(error.message)
+    const message = els.empty.querySelector('.choices [role="alert"]')
+    if (message) message.textContent = error.message
+    else showBanner(error.message)
     return false
   } finally {
     app.attaching = null
   }
 }
 
-function showChoices(candidates, problems = []) {
-  setStatus('', 'Which file is this?')
+function showChoices({ workspaces, preferred, suggestions, problems = [] }) {
+  setStatus('', 'Choose the open .tex file')
   els.empty.hidden = false
-  els.empty.querySelector('.title').textContent = candidates.length ? 'Which file is this?' : 'File not found'
-  els.empty.querySelector('.muted').textContent = candidates.length
-    ? 'Orca does not tell plugin editors where a file lives, and this text matches more than one file (or has unsaved edits). Pick it:'
-    : 'No .tex file in your workspaces matches this text. Save the file, then reopen this view.' +
-      (problems.length ? ` Some workspaces could not be read: ${problems.join('; ')}` : '')
+  els.empty.querySelector('.title').textContent = 'Which file is open?'
+  els.empty.querySelector('.muted').textContent =
+    'Choose the source for this preview. Search by name or enter a path relative to the workspace.'
   els.empty.querySelector('.choices')?.remove()
-  const list = document.createElement('div')
-  list.className = 'choices'
-  for (const candidate of candidates) {
-    const button = document.createElement('button')
-    button.textContent = candidate.label
-    button.title = candidate.path
-    button.addEventListener('click', async () => {
-      list.remove()
-      if (await attach({ path: candidate.path, workspaceId: candidate.workspaceId })) void poll()
-    })
-    list.append(button)
+  const picker = document.createElement('div')
+  picker.className = 'choices'
+  picker.innerHTML = `
+    <select aria-label="Workspace"></select>
+    <div class="path-row">
+      <input type="search" aria-label="File name or path" placeholder="Search or paste a .tex path" spellcheck="false" />
+      <button class="primary" type="button">Use path</button>
+      <button type="button" class="rescan">Rescan</button>
+    </div>
+    <div role="alert"></div>
+    <div class="file-list"></div>`
+  const workspace = picker.querySelector('select')
+  const input = picker.querySelector('input')
+  const submit = picker.querySelector('.primary')
+  const list = picker.querySelector('.file-list')
+  const message = picker.querySelector('[role="alert"]')
+  for (const { id, label } of workspaces) workspace.add(new Option(label, id, false, id === preferred))
+  let files = []
+  let singleMatch = null
+  const choose = async (choice) => {
+    message.textContent = ''
+    if (await attach(choice)) void poll()
   }
-  els.empty.append(list)
+  // Treat common separators alike for filtering only. Always attach the actual path.
+  const key = (name) => name.toLowerCase().replace(/[-_ ]/g, '-').replaceAll('\\', '/')
+  function render() {
+    const query = key(input.value.trim())
+    list.replaceChildren()
+    for (const file of files) {
+      if (!key(file.label).includes(query) && !key(file.path).endsWith(query)) continue
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.textContent = file.label
+      button.title = file.path
+      button.onclick = () => choose({ path: file.path, workspaceId: workspace.value })
+      list.append(button)
+    }
+    singleMatch = list.childElementCount === 1 && query && !query.includes('/') ? list.firstElementChild : null
+    submit.textContent = singleMatch ? 'Use match' : 'Use path'
+    if (!list.childElementCount) list.textContent = 'No indexed matches. Enter a complete .tex path or rescan.'
+  }
+  async function loadFiles() {
+    const workspaceId = workspace.value
+    list.textContent = 'Loading…'
+    files = []
+    singleMatch = null
+    submit.textContent = 'Use path'
+    if (!workspaceId) {
+      list.textContent = 'Open a workspace in Orca, then rescan.'
+      return
+    }
+    try {
+      const result = await request('latex.files', { workspaceId })
+      if (workspace.value !== workspaceId) return
+      const rank = (file) => suggestions.indexOf(file.path) + 1 || suggestions.length + 1
+      files = result.sort((a, b) => rank(a) - rank(b))
+      render()
+    } catch (error) {
+      if (workspace.value === workspaceId) list.textContent = error.message
+    }
+  }
+  workspace.onchange = () => { message.textContent = ''; void loadFiles() }
+  input.oninput = () => { message.textContent = ''; render() }
+  input.onkeydown = (event) => {
+    if (event.key === 'Enter' && !event.isComposing) submit.click()
+  }
+  submit.onclick = () => {
+    const path = input.value.trim()
+    if (singleMatch) singleMatch.click()
+    else if (path) void choose({ path, workspaceId: workspace.value })
+  }
+  picker.querySelector('.rescan').onclick = () => choose({ refresh: true })
+  message.textContent = problems.join(' ')
+  els.empty.append(picker)
+  void loadFiles()
 }
 
 async function poll() {
   while (!app.closed && app.sessionId) {
     try {
-      const state = await request('latex.wait', { sessionId: app.sessionId, since: app.since }, 60000)
+      const sessionId = app.sessionId
+      const state = await request('latex.wait', { sessionId, since: app.since }, 60000)
+      if (app.closed || app.sessionId !== sessionId) return
+      await app.followDisk?.(state.sourceRev)
+      if (app.closed || app.sessionId !== sessionId) return
       if (app.lostContact) {
         app.lostContact = false
         showBanner('')
@@ -289,10 +402,13 @@ async function poll() {
 }
 
 let updateTimer = 0
-function textChanged() {
+function textChanged(fromHost = false) {
   clearTimeout(updateTimer)
   updateTimer = setTimeout(async () => {
-    if (!app.sessionId) return
+    if (!app.sessionId) {
+      if (fromHost && !app.attaching && (await attach({ refresh: true }))) void poll()
+      return
+    }
     try {
       await sendText()
       scheduleProjectRefresh()
@@ -843,7 +959,8 @@ async function start() {
   if (MODE === 'split') {
     app.applySplit = setupDivider()
     const { createSourceEditor } = await import('./source-editor.js')
-    app.doc = await orca.document.session({ debounceMs: 200 })
+    app.doc = await splitSession(orca.document, recoverDraft)
+    app.text = app.doc.value
     app.editor = createSourceEditor(els.source, {
       text: app.doc.value,
       readOnly: app.doc.readOnly,
@@ -851,18 +968,25 @@ async function start() {
       // Double-click a word: it is selected as usual, and the PDF shows where that line went.
       onDoubleClick: (line) => void syncForward(app.relToRoot, line),
       onChange: (text) => {
+        app.text = text
         app.doc.change(text)
         textChanged()
       }
     })
     app.doc.onReplace((text) => {
+      if (app.text === text) return
+      app.text = text
       app.editor.replace(text)
-      textChanged()
+      textChanged(true)
     })
     requestAnimationFrame(() => app.editor.focus())
   } else {
     app.doc = await orca.document.session()
-    app.doc.onReplace(() => textChanged())
+    app.text = app.doc.value
+    app.doc.onReplace((text) => {
+      app.text = text
+      textChanged(true)
+    })
   }
   trackPlace()
   if (await attach()) void poll()
