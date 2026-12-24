@@ -1,10 +1,11 @@
 // Builds the fixture project with the TeX installed on this machine; skipped without one.
 import assert from 'node:assert/strict'
-import { cp, mkdtemp, rm, stat } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { after, test } from 'node:test'
 import { compileDocument } from '../worker/compile.mjs'
+import { readPreview } from '../worker/preview.mjs'
 import { scanProject } from '../worker/project.mjs'
 import { createSynctex } from '../worker/synctex.mjs'
 import { detectTools } from '../worker/tools.mjs'
@@ -36,7 +37,6 @@ test('builds the PDF and reports issues in the file they come from', { skip }, a
 
 test('unsaved text in the overlay folder is what gets built, under its project name', { skip }, async () => {
   const overlayDir = path.join(work, 'overlay')
-  const { mkdir, writeFile, readFile } = await import('node:fs/promises')
   await mkdir(overlayDir, { recursive: true })
   const text = await readFile(path.join(rootDir, 'chapter.tex'), 'utf8')
   await writeFile(path.join(overlayDir, 'chapter.tex'), text.replace('missing:chapter', 'missing:unsaved'))
@@ -59,4 +59,34 @@ test('SyncTeX and the .aux numbers of the last build', { skip }, async () => {
   assert.equal(figure.page, '1')
   const knuth = project.citations.find((entry) => entry.key === 'knuth1984')
   if (info.tools.bibtex) assert.equal(knuth.number, '1')
+})
+
+test('a new view can reuse the PDF only while the document, chapters and bibliography still match', { skip }, async () => {
+  const overlayDir = path.join(work, 'buffers')
+  const useLatexmk = Boolean(info.tools.latexmk)
+  const state = { root, rootDir, projectDir: rootDir, outDir: rootDir, engine: 'pdflatex', overlayDir, overlays: new Map() }
+  const reopen = () => readPreview(state, useLatexmk)
+  const chapter = path.join(rootDir, 'chapter.tex')
+  const text = await readFile(chapter, 'utf8')
+  const edited = text.replace('missing:chapter', 'missing:updated')
+  await mkdir(overlayDir)
+  await writeFile(path.join(overlayDir, 'chapter.tex'), edited)
+  state.overlays.set(chapter, edited)
+  const result = await build({ outDir: rootDir, overlayDir })
+  assert.ok(result.ok, result.logTail)
+  assert.ok(result.issues.some((issue) => issue.message.includes('missing:updated')))
+  const cached = await reopen()
+  assert.deepEqual(cached?.bytes, await readFile(result.pdfPath))
+  assert.deepEqual(cached.result.issues, result.issues)
+  state.overlays.clear()
+  assert.equal(await reopen(), null, 'discarded unsaved edits')
+  await writeFile(chapter, edited)
+  assert.ok(await reopen(), 'saving the same text keeps the PDF current')
+  state.overlays.set(root, '% new text')
+  assert.equal(await reopen(), null, 'a changed buffer')
+  state.overlays.clear()
+  if (info.tools.bibtex) {
+    await writeFile(path.join(rootDir, 'refs.bib'), '% changed bibliography')
+    assert.equal(await reopen(), null, 'bibliography inputs are read outside the TeX engine')
+  }
 })

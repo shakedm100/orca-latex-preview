@@ -92,6 +92,7 @@ svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width:
 button.primary svg { fill: currentColor; stroke: none; }
 
 .status { display: inline-flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; }
+.status:empty { display: none; }
 .status::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
 .status.ok::before { background: var(--ok); }
 .status.warnings::before { background: var(--warn); }
@@ -115,6 +116,7 @@ button.primary svg { fill: currentColor; stroke: none; }
 
 /* ---- PDF */
 .viewer { position: relative; flex: 1; overflow: auto; background: var(--canvas); outline: none; }
+.preview-frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; object-position: top center; pointer-events: none; }
 .pages { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 10px 12px 24px; min-width: min-content; }
 .page { position: relative; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); flex: none; }
 .page canvas { display: block; width: 100%; height: 100%; }

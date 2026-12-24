@@ -12,6 +12,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { compileDocument, GENERATED } from './compile.mjs'
 import { inputsDigest } from './inputs.mjs'
+import { readPreview } from './preview.mjs'
 import { createPreambleCache } from './preamble.mjs'
 import { chooseEngine, resolveRoot, scanTex } from './discover.mjs'
 import { scanProject } from './project.mjs'
@@ -57,7 +58,7 @@ export default async function activate(orca) {
   const builds = new Map()
   /** @type {Map<string, any>} session id -> { id, file, build, lastSeen } */
   const sessions = new Map()
-  let pdfRev = 0
+  let pdfRev = Date.now() // a reconnecting editor may still have the previous worker's first PDF
   const preambleCache = createPreambleCache()
   const remote = createRemoteMirror({ cacheRoot: CACHE_ROOT, log: (message) => orca.log(message) })
 
@@ -223,6 +224,8 @@ export default async function activate(orca) {
   function snapshot(build) {
     if (!build) return null
     const r = build.result
+    // A worker restart assigns a new revision even when the local PDF is identical.
+    if (build.pdf && !build.workspace?.remote) build.pdf.digest ??= hash(build.pdf.bytes)
     return {
       version: build.version,
       root: build.root,
@@ -230,6 +233,7 @@ export default async function activate(orca) {
       engine: build.engine,
       status: build.status,
       rev: build.pdf ? build.pdf.rev : 0,
+      pdfDigest: build.pdf?.digest,
       pdfSize: build.pdf ? build.pdf.bytes.length : 0,
       chunks: build.pdf ? Math.ceil(build.pdf.bytes.length / CHUNK_BYTES) : 0,
       outDir: build.outDir,
@@ -238,6 +242,7 @@ export default async function activate(orca) {
         ? {
             ok: r.ok,
             produced: r.produced,
+            cached: r.cached ?? false,
             durationMs: r.durationMs,
             usedLatexmk: r.usedLatexmk,
             usedPreamble: r.usedPreamble ?? false,
@@ -287,6 +292,7 @@ export default async function activate(orca) {
       pdf: null,
       result: null,
       compiling: false,
+      lookup: 0,
       queued: false,
       chain: 0,
       overlays: new Map(), // absolute source path -> unsaved text
@@ -437,14 +443,52 @@ export default async function activate(orca) {
 
   function scheduleBuild(build, delay) {
     clearTimeout(build.debounce)
-    build.debounce = setTimeout(() => void runBuild(build), delay)
+    build.lookup += 1
+    build.debounce = setTimeout(() => {
+      build.debounce = null
+      void runBuild(build)
+    }, delay)
+  }
+
+  // Switching tabs recreates the editor. A local PDF can outlive both the
+  // in-memory build and the worker. Check it against the current buffers first.
+  async function resumePreview(build, file, edited) {
+    if (build.compiling) {
+      if (edited && build.activeOverlays.get(file) !== build.overlays.get(file)) build.queued = true
+      return
+    }
+    if (build.debounce) return
+    const canRestore = !build.workspace?.remote && (!build.result || build.result.ok)
+    if (!canRestore && build.result && !edited) return
+    const lookup = ++build.lookup
+    let cached = null
+    if (canRestore) {
+      const useLatexmk = toolInfo.tools.latexmk && (await setting('useLatexmk', true))
+      cached = await readPreview(build, Boolean(useLatexmk))
+    }
+    // A newer attach, edit or manual compile takes precedence over this lookup.
+    if (build.lookup !== lookup || build.abort.signal.aborted) return
+    if (!cached) {
+      build.trigger = `opened ${path.basename(file)}`
+      scheduleBuild(build, 0)
+      return
+    }
+    if (build.pdf?.bytes === cached.bytes) {
+      build.result.cached = true
+      return
+    }
+    build.pdf = { rev: ++pdfRev, mtime: cached.mtime, bytes: cached.bytes, sources: new Map(build.overlays) }
+    build.result = cached.result
+    build.status = 'ok'
+    changed(build)
+    orca.log(`${path.basename(build.root)}: reused PDF`)
   }
 
   /** Writes the unsaved buffers where TeX looks first, mirroring their project paths. */
   async function writeOverlays(build) {
     await rm(build.overlayDir, { recursive: true, force: true })
     await mkdir(build.overlayDir, { recursive: true })
-    for (const [file, text] of build.overlays) {
+    for (const [file, text] of build.activeOverlays) {
       const rel = path.relative(build.rootDir, file)
       if (rel.startsWith('..') || path.isAbsolute(rel)) continue // outside the project: TeX reads it from disk
       const target = path.join(build.overlayDir, rel)
@@ -455,6 +499,7 @@ export default async function activate(orca) {
 
   /** \include writes an .aux per folder, which must exist in the output folder. */
   async function mirrorFolders(build) {
+    if (build.outDir === build.rootDir) return
     const { dirs } = await scanTex(build.rootDir, true)
     for (const dir of dirs) {
       const rel = path.relative(build.rootDir, dir)
@@ -469,6 +514,7 @@ export default async function activate(orca) {
       return
     }
     build.compiling = true
+    build.activeOverlays = new Map(build.overlays)
     build.queued = false
     build.status = 'compiling'
     build.chain = chained ? build.chain + 1 : 0
@@ -476,7 +522,6 @@ export default async function activate(orca) {
     try {
       await mkdir(build.outDir, { recursive: true })
       await Promise.all([writeOverlays(build), mirrorFolders(build)])
-      const sources = new Map(build.overlays) // the unsaved text this PDF is built from
       const result = await compileDocument({
         root: build.root,
         engine: build.engine,
@@ -495,7 +540,7 @@ export default async function activate(orca) {
       build.result = result
       if (result.pdfPath && (!build.pdf || build.pdf.mtime !== result.pdfMtime)) {
         pdfRev += 1
-        build.pdf = { rev: pdfRev, mtime: result.pdfMtime, bytes: await readFile(result.pdfPath), sources }
+        build.pdf = { rev: pdfRev, mtime: result.pdfMtime, bytes: await readFile(result.pdfPath), sources: build.activeOverlays }
         if (build.workspace?.remote) {
           // What it was built from, so an upload of a PDF from the same files can be skipped.
           build.pdf.inputs = await inputsDigest({
@@ -529,6 +574,7 @@ export default async function activate(orca) {
       }
     } finally {
       build.compiling = false
+      build.activeOverlays = null
       build.trigger = null
     }
     changed(build)
@@ -549,7 +595,7 @@ export default async function activate(orca) {
       return false
     }
     const full = path.resolve(build.projectDir, filename)
-    if (full === build.outDir || full.startsWith(build.outDir + path.sep)) return false
+    if (build.outDir !== build.rootDir && (full === build.outDir || full.startsWith(build.outDir + path.sep))) return false
     const name = path.basename(filename).toLowerCase()
     if (name.includes('(busy)') || name.endsWith('~') || name.startsWith('.#') || name.startsWith('.~')) return false
     // The copy of a remote workspace: its "last used" marker, and rsync's temporary files.
@@ -557,6 +603,8 @@ export default async function activate(orca) {
     if (name.endsWith('.synctex.gz') || name.endsWith('.run.xml')) return false
     const ext = path.extname(name)
     if (GENERATED.has(ext)) return false
+    // When the output is beside the source, filter generated files individually.
+    if (build.outDir === build.rootDir && (!ext || ext === '.fmt')) return false
     // A PDF next to the main file is an earlier build of it (yours or another tool's).
     const rootBase = path.basename(build.root).replace(/\.[^.]+$/, '').toLowerCase()
     if (path.dirname(full) === build.rootDir && name.startsWith(`${rootBase}.`) && !SOURCE_EXTS.has(ext)) return false
@@ -691,11 +739,7 @@ export default async function activate(orca) {
     sessions.set(session.id, session)
     build.sessions.add(session.id)
     const edited = typeof text === 'string' ? await setOverlay(build, file, text) : false
-    // A second view opening while the first build runs waits for that build.
-    if ((!build.result && !build.compiling) || edited) {
-      build.trigger = `opened ${path.basename(file)}`
-      scheduleBuild(build, 0)
-    }
+    await resumePreview(build, file, edited)
     orca.log(`attached ${file} (main ${root})`)
     const pending = pendingJumps.get(path.normalize(file))
     pendingJumps.delete(path.normalize(file))
@@ -826,6 +870,20 @@ export default async function activate(orca) {
   orca.panels.handle('latex.syncForward', async ({ sessionId, file, line }) => {
     const session = sessionOf(sessionId)
     return session.build.synctex.forward(file ? path.resolve(session.build.rootDir, file) : session.file, Number(line))
+  })
+
+  orca.panels.handle('latex.scrollMap', async ({ sessionId, rev, offset = 0 }) => {
+    const session = sessionOf(sessionId)
+    const { build } = session
+    if (build.compiling || build.pdf?.rev !== rev) return null
+    if (session.scrollMap?.rev !== rev) {
+      const rows = await build.synctex.scrollMap(session.file)
+      if (build.compiling || build.pdf?.rev !== rev) return null
+      session.scrollMap = { rev, rows }
+    }
+    // Keep even book-length maps within the answer limit.
+    const rows = session.scrollMap.rows.slice(offset, offset + 16000)
+    return { rows, more: offset + rows.length < session.scrollMap.rows.length }
   })
 
   orca.panels.handle('latex.syncInverse', async ({ sessionId, page, x, y }) => {

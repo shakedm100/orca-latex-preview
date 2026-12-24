@@ -3,6 +3,8 @@ window.__pluginStarted = true
 // orca.document.session(), edits it in the split view, and sends its text to the plugin worker,
 // which compiles it (unsaved edits included) and returns the PDF.
 import { createViewer } from './viewer.js'
+import { scrollAnchors } from './scroll-sync.js'
+import { cachedFrame, cachedPdf, rememberFrame, rememberPdf } from './preview-cache.js'
 
 const MODE = document.body.dataset.mode // 'pdf' | 'split'
 const $ = (id) => document.getElementById(id)
@@ -80,9 +82,12 @@ const viewer = createViewer({
   pageCount: $('pageCount'),
   zoomLabel: els.zoomLabel,
   onChange: () => {
+    els.viewer.querySelector('.preview-frame')?.remove()
     els.empty.hidden = true
     els.download.disabled = false
   },
+  onRendered: scheduleFrame,
+  onScroll: followPdf,
   onDoubleClick: (point) => void syncInverse(point),
   onFind: (result) => showFindResult(result)
 })
@@ -101,6 +106,7 @@ const app = {
   issuesOpen: false,
   userToggledIssues: false,
   editor: null, // CodeMirror controller in split mode
+  scrollSync: null,
   project: null, // outline, labels, citations... from the worker
   projectKey: null,
   closed: false
@@ -109,7 +115,7 @@ const app = {
 // ------------------------------------------------------------------ messages
 
 function setEmpty(title, text) {
-  if (viewer.hasDocument) return
+  if (viewer.hasDocument || els.viewer.querySelector('.preview-frame')) return
   els.empty.hidden = false
   els.empty.querySelector('.title').textContent = title
   els.empty.querySelector('.muted').textContent = text ?? ''
@@ -170,6 +176,41 @@ function restorePlace() {
   if (place.pdf) viewer.setPlace(place.pdf)
   if (place.split && app.applySplit) app.applySplit(place.split)
   if (place.source && app.editor) app.editor.setPlace(place.source)
+  return place.pdf
+}
+
+let frameTimer = 0
+let savedFrame = ''
+
+function frameId(digest, place) {
+  return JSON.stringify([digest, place, els.viewer.offsetWidth, els.viewer.offsetHeight])
+}
+
+function scheduleFrame() {
+  clearTimeout(frameTimer)
+  frameTimer = setTimeout(() => {
+    const state = app.state
+    if (app.closed || !state?.pdfDigest || state.rev !== app.shownRev) return
+    const place = viewer.getPlace()
+    if (!place) return
+    const id = frameId(state.pdfDigest, place)
+    if (id === savedFrame) return
+    const canvas = viewer.captureViewport(place.index)
+    if (!canvas) return
+    savePlace()
+    rememberFrame(placeKey(), id, canvas, viewer.pageCount)
+    savedFrame = id
+  }, 120)
+}
+
+async function restoreFrame(digest, place) {
+  if (!digest || !place) return
+  const id = frameId(digest, place)
+  const frame = await cachedFrame(placeKey(), id)
+  if (!frame || app.closed || viewer.hasDocument || app.state?.pdfDigest !== digest || !app.loadingRev) return
+  els.empty.hidden = true
+  viewer.showFrame(frame)
+  savedFrame = id
 }
 
 let placeTimer = 0
@@ -182,6 +223,7 @@ function placeChanged() {
 }
 
 function trackPlace() {
+  els.viewer.addEventListener('scroll', scheduleFrame, { passive: true })
   document.addEventListener('scroll', placeChanged, { capture: true, passive: true })
   for (const type of ['keyup', 'pointerup']) document.addEventListener(type, placeChanged, true)
   document.addEventListener('visibilitychange', () => {
@@ -210,7 +252,6 @@ function pruneStoredPlaces() {
 async function attach(choice) {
   if (app.attaching) return app.attaching
   app.attaching = (async () => {
-    setStatus('compiling', 'Finding this file in your workspaces…')
     const input = await withText({ ...choice }, app.doc.value)
     const answer = await request('latex.attach', input, 120000)
     if (!answer.sessionId) {
@@ -220,10 +261,11 @@ async function attach(choice) {
     app.sessionId = answer.sessionId
     const firstAttach = !app.file
     app.file = answer.file
-    if (firstAttach) restorePlace()
+    const place = firstAttach && restorePlace()
     app.relToRoot = answer.relToRoot
     els.compile.disabled = false
     applyState(answer.state)
+    if (place) void restoreFrame(answer.state?.pdfDigest, place)
     if (answer.jump) jumpToLine(answer.jump.line)
     return true
   })()
@@ -350,17 +392,16 @@ function applyState(state) {
   app.since = state.version
   const result = state.result
   const engine = (result?.usedLatexmk ? `latexmk with ${state.engine}` : state.engine) + (result?.usedPreamble ? ', precompiled preamble' : '')
-  if (state.status === 'compiling' || (state.status === 'idle' && !result)) {
+  if (state.status === 'compiling') {
     setStatus('compiling', `Compiling ${state.name}…`, `${state.root}\n${engine}`)
+    if (!viewer.hasDocument) setEmpty('Compiling…')
   } else if (result) {
     const errors = result.issues.filter((issue) => issue.severity === 'error').length
-    const label =
-      state.status === 'ok'
-        ? `Compiled in ${formatMs(result.durationMs)}`
-        : state.status === 'warnings'
-          ? `Compiled with ${plural(errors, 'error')}`
-          : 'Build failed'
-    const title = `${state.root}\n${engine}, ${formatMs(result.durationMs)}\nOutput: ${state.outDir}`
+    let label = 'Build failed'
+    if (state.status === 'ok') label = result.cached ? 'PDF up to date' : `Compiled in ${formatMs(result.durationMs)}`
+    if (state.status === 'warnings') label = `Compiled with ${plural(errors, 'error')}`
+    const detail = result.cached ? engine : `${engine}, ${formatMs(result.durationMs)}`
+    const title = `${state.root}\n${detail}\nOutput: ${state.outDir}`
     const sync = syncLabel(state.upload)
     if (sync) setStatus(sync.kind ?? state.status, `${label} · ${sync.text}`, `${title}\n${sync.title}`)
     else setStatus(state.status, label, title)
@@ -372,7 +413,10 @@ function applyState(state) {
     void refreshProject()
   }
   if (state.rev && state.rev !== app.shownRev && state.rev !== app.loadingRev) {
-    void loadPdf(state.rev, state.chunks, state.pdfSize)
+    void loadPdf(state)
+  }
+  if (app.editor && state.rev && (state.status === 'ok' || state.status === 'warnings')) {
+    void prepareScrollSync(state.rev)
   }
 }
 
@@ -609,6 +653,46 @@ function toast(message) {
   setTimeout(() => note.remove(), 3500)
 }
 
+// Fetch the map once per build, never on the trackpad's scroll path.
+async function prepareScrollSync(rev) {
+  const { sessionId } = app
+  if (app.scrollSync?.rev === rev && app.scrollSync.sessionId === sessionId) return
+  const sync = { rev, sessionId, pending: false, anchors: null }
+  app.scrollSync = sync
+  try {
+    const rows = []
+    for (;;) {
+      const part = await request('latex.scrollMap', { sessionId, rev, offset: rows.length })
+      if (app.closed || app.scrollSync !== sync) return
+      if (!part) {
+        app.scrollSync = null
+        return
+      }
+      rows.push(...part.rows)
+      if (!part.more) break
+    }
+    sync.anchors = scrollAnchors(rows)
+    if (sync.pending) followPdf()
+  } catch {
+    // SyncTeX is optional. A later build can supply a fresh map.
+    if (app.scrollSync === sync) app.scrollSync = null
+  }
+}
+
+function followPdf() {
+  const sync = app.scrollSync
+  if (!sync || sync.rev !== app.shownRev || sync.sessionId !== app.sessionId || app.closed) return
+  sync.pending = !sync.anchors
+  if (sync.pending) return
+  const target = viewer.sourceAtCenter(sync.anchors)
+  if (target) app.editor.follow(target)
+}
+
+function cancelFollow() {
+  if (app.scrollSync) app.scrollSync.pending = false
+  app.editor?.cancelFollow()
+}
+
 /** Source to PDF: the given line (the cursor's by default) shown and marked in the PDF. */
 async function syncForward(file, line) {
   if (!app.sessionId || !viewer.hasDocument) return
@@ -625,6 +709,7 @@ async function syncForward(file, line) {
 /** PDF to source: a double-click on the PDF moves the cursor to the line that made it. */
 async function syncInverse(point) {
   if (!app.sessionId) return
+  cancelFollow()
   try {
     const hit = await request('latex.syncInverse', { sessionId: app.sessionId, ...point })
     if (!hit) return
@@ -670,22 +755,46 @@ function decodeInto(text, into, offset) {
   return binary.length
 }
 
-async function loadPdf(rev, chunks, size) {
+async function fetchPdf({ rev, chunks, pdfSize }) {
+  const bytes = new Uint8Array(pdfSize)
+  let offset = 0
+  for (let index = 0; index < chunks; index += 1) {
+    const { data } = await request('latex.chunk', { sessionId: app.sessionId, rev, index }, 60000)
+    if (app.loadingRev !== rev) return null
+    offset += decodeInto(data, bytes, offset)
+  }
+  return bytes
+}
+
+async function loadPdf(state) {
+  const { rev, pdfDigest, pdfSize } = state
   app.loadingRev = rev
   try {
-    const bytes = new Uint8Array(size)
-    let offset = 0
-    for (let index = 0; index < chunks; index += 1) {
-      const { data } = await request('latex.chunk', { sessionId: app.sessionId, rev, index }, 60000)
-      if (app.loadingRev !== rev) return
-      offset += decodeInto(data, bytes, offset)
+    let bytes = await cachedPdf(pdfDigest, pdfSize)
+    if (app.loadingRev !== rev) return
+    if (bytes) {
+      try {
+        await viewer.show(bytes.slice()) // PDF.js takes ownership of the copy.
+      } catch {
+        bytes = null // Retry from the worker if a cache entry is unreadable.
+      }
     }
-    app.bytes = bytes.slice()
-    await viewer.show(bytes) // pdf.js takes ownership of `bytes`
+    if (!bytes && app.loadingRev === rev) {
+      bytes = await fetchPdf(state)
+      if (!bytes) return
+      await viewer.show(bytes.slice())
+      rememberPdf(pdfDigest, bytes)
+    }
+    if (app.loadingRev !== rev) return
+    app.bytes = bytes
     app.shownRev = rev
+    scheduleFrame()
     showBanner('')
   } catch (error) {
-    if (error.code !== 'conflict') showBanner(`Could not load the PDF: ${error.message}`)
+    if (app.loadingRev === rev && error.code !== 'conflict') {
+      setEmpty('Could not load the PDF')
+      showBanner(`Could not load the PDF: ${error.message}`)
+    }
   } finally {
     if (app.loadingRev === rev) app.loadingRev = 0
   }
@@ -840,10 +949,19 @@ async function start() {
     setEmpty('This Orca is too old', 'The LaTeX views need Orca 1.4.246 or newer.')
     return
   }
+  // Give a returning tab time to paint its frame before showing a loading message.
+  setTimeout(() => {
+    if (app.closed || !els.empty.hidden || viewer.hasDocument || els.viewer.querySelector('.preview-frame')) return
+    if (!els.status.textContent) setStatus('', 'Opening preview…')
+    if (!els.status.classList.contains('failed')) setEmpty('Opening preview…')
+  }, 350)
   if (MODE === 'split') {
     app.applySplit = setupDivider()
-    const { createSourceEditor } = await import('./source-editor.js')
-    app.doc = await orca.document.session({ debounceMs: 200 })
+    for (const type of ['pointerdown', 'keydown', 'wheel', 'compositionstart']) {
+      els.source.addEventListener(type, cancelFollow, { capture: true, passive: true })
+    }
+    const [session, { createSourceEditor }] = await Promise.all([orca.document.session({ debounceMs: 200 }), import('./source-editor.js')])
+    app.doc = session
     app.editor = createSourceEditor(els.source, {
       text: app.doc.value,
       readOnly: app.doc.readOnly,

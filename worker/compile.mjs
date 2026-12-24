@@ -119,7 +119,10 @@ function buildEnv(options, dir) {
     half_error_line: '238',
     // Unsaved buffers come first, then the project folder, then TeX's own tree (the trailing
     // empty entry). BibTeX runs inside the output folder but its .bib files sit with the sources.
-    TEXINPUTS: [options.overlayDir, dir, ''].filter((entry) => entry !== undefined).join(path.delimiter),
+    // When output is beside the source, latexmk prepends '.' unless already listed.
+    // Keep it after the editor buffers so the PDF reflects unsaved edits.
+    TEXINPUTS: [options.overlayDir, dir, options.outDir === dir ? '.' : undefined, '']
+      .filter((entry) => entry !== undefined).join(path.delimiter),
     BIBINPUTS: [options.overlayDir, dir, ''].filter((entry) => entry !== undefined).join(path.delimiter),
     BSTINPUTS: [options.overlayDir, dir, ''].filter((entry) => entry !== undefined).join(path.delimiter),
     // A precompiled preamble sits in the output folder.
@@ -212,17 +215,7 @@ async function compileOnce(options, format) {
   }
 
   const log = await readIfExists(logPath)
-  const issues = parseLog(log).map((issue) => {
-    if (!issue.file) return issue
-    let absolute = path.resolve(dir, issue.file)
-    // An unsaved buffer is read from the overlay folder: report it as the project file it stands for.
-    if (options.overlayDir) {
-      const inOverlay = path.relative(options.overlayDir, absolute)
-      if (!inOverlay.startsWith('..') && !path.isAbsolute(inOverlay)) absolute = path.join(dir, inOverlay)
-    }
-    const relative = path.relative(dir, absolute)
-    return { ...issue, file: relative.startsWith('..') || path.isAbsolute(relative) ? absolute : relative.split(path.sep).join('/') }
-  })
+  const issues = projectIssues(log, dir, options.overlayDir)
   for (const step of steps) {
     if (step.missing) {
       continue // reported as a requirement below
@@ -263,6 +256,20 @@ async function compileOnce(options, format) {
     durationMs: Date.now() - started,
     logTail: log.slice(-LOG_TAIL_BYTES)
   }
+}
+
+export function projectIssues(log, dir, overlayDir) {
+  return parseLog(log).map((issue) => {
+    if (!issue.file) return issue
+    let absolute = path.resolve(dir, issue.file)
+    // An unsaved buffer is read from the overlay folder: report it as the project file it stands for.
+    if (overlayDir) {
+      const inOverlay = path.relative(overlayDir, absolute)
+      if (!inOverlay.startsWith('..') && !path.isAbsolute(inOverlay)) absolute = path.join(dir, inOverlay)
+    }
+    const relative = path.relative(dir, absolute)
+    return { ...issue, file: relative.startsWith('..') || path.isAbsolute(relative) ? absolute : relative.split(path.sep).join('/') }
+  })
 }
 
 /** Extensions whose changes should never trigger a rebuild: everything the build writes. */
