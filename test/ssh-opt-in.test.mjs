@@ -24,7 +24,7 @@ async function attach(settings) {
   }
   await activate({
     log: (message) => log.push(message),
-    settings: { get: async (key) => settings[key] },
+    settings: { get: async (key) => settings[key], onDidChange: () => ({ dispose() {} }) },
     host: { has: (name) => name in calls, call: async (name) => calls[name] },
     panels: { handle: (name, handler) => handlers.set(name, handler) }
   })

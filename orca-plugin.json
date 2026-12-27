@@ -76,6 +76,13 @@
         "default": true
       },
       {
+        "key": "copilotEnabled",
+        "title": "GitHub Copilot inline suggestions",
+        "description": "In Editor | PDF for local workspaces, send text near the cursor to GitHub via the installed Copilot language server. Requires an existing Copilot sign-in.",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "autoCompile",
         "title": "Compile as you type",
         "description": "Rebuild after each pause in typing and whenever a project file changes on disk. Off means only the Recompile button builds.",
