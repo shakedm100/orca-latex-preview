@@ -1,6 +1,6 @@
 // The gear in the toolbar: the plugin's everyday settings, changed in place. They are the same
 // settings Orca lists under the plugin, so a change shows in every open view. Settings that let a
-// document run commands, and those that take folders, stay in Orca's Settings only.
+// document run commands stay in Orca's Settings only.
 
 /** `split`: only for Editor | PDF. `rebuild`: the PDF on screen may change, so build again. */
 export const OPTIONS = [
@@ -18,7 +18,14 @@ export const OPTIONS = [
   { key: 'precompilePreamble', label: 'Precompile the preamble', note: 'Faster rebuilds with pdfLaTeX.', fallback: true, rebuild: true },
   { key: 'useLatexmk', label: 'Use latexmk when installed', fallback: true, rebuild: true },
   { key: 'engine', label: 'TeX engine', fallback: 'auto', rebuild: true, choices: { auto: 'Auto', pdflatex: 'pdfLaTeX', xelatex: 'XeLaTeX', lualatex: 'LuaLaTeX' } },
-  { group: 'SSH folders' },
+  { group: 'Documents on SSH hosts' },
+  {
+    key: 'sshFolders',
+    label: 'SSH folders',
+    note: 'One per line, host:/full/path, with the host as you type it after ssh. The plugin connects only to these, with your own ssh.',
+    fallback: '',
+    placeholder: 'myserver:/home/me/paper'
+  },
   {
     key: 'uploadPdf',
     label: 'Copy the PDF to the SSH host',
@@ -33,11 +40,16 @@ export function optionsFor(split) {
   return shown.filter((option, i) => !option.group || (shown[i + 1] && !shown[i + 1].group))
 }
 
-/** Fills `panel` and opens it from `toggle`. `onRebuild` runs after a change that needs a build. */
-export function setupSettings({ toggle, panel, settings, split, onRebuild }) {
+/**
+ * Fills `panel` and opens it from `toggle`. `onRebuild` runs after a change that needs a build.
+ * `checkFolders` says what is wrong with a list of SSH folders (an empty list: nothing), and
+ * `onFolders` runs once one is saved. Returns `open(key)`, which puts the cursor in that setting,
+ * or null when this Orca gives views no settings.
+ */
+export function setupSettings({ toggle, panel, settings, split, onRebuild, checkFolders, onFolders }) {
   if (!settings?.get || !settings.set) {
     toggle.hidden = true
-    return
+    return null
   }
   const inputs = new Map() // key -> { option, input }
   const problem = document.createElement('p')
@@ -45,12 +57,14 @@ export function setupSettings({ toggle, panel, settings, split, onRebuild }) {
   problem.setAttribute('role', 'alert')
 
   function show(option, input, value) {
-    if (option.choices) input.value = value in option.choices ? value : option.fallback
+    if (option.placeholder) input.value = String(value)
+    else if (option.choices) input.value = value in option.choices ? value : option.fallback
     else input.checked = value === true
   }
 
   async function read(key) {
-    const { option, input } = inputs.get(key)
+    const { option, input, edited } = inputs.get(key)
+    if (edited) return // typed but not saved: closing and reopening the panel keeps it
     show(option, input, (await settings.get(key)) ?? option.fallback)
   }
 
@@ -69,11 +83,70 @@ export function setupSettings({ toggle, panel, settings, split, onRebuild }) {
     }
   }
 
+  /** The list of folders: a text box with its own Save, since half a line is not a folder. */
+  function addFolders(option) {
+    const row = document.createElement('div')
+    row.className = 'setting folders'
+    const label = document.createElement('label')
+    label.textContent = option.label
+    const input = document.createElement('textarea')
+    input.id = `setting-input-${option.key}`
+    label.htmlFor = input.id
+    input.rows = 2
+    input.maxLength = 4000
+    input.spellcheck = false
+    input.placeholder = option.placeholder
+    const note = document.createElement('small')
+    note.id = `setting-${option.key}`
+    note.textContent = option.note
+    input.setAttribute('aria-describedby', note.id)
+    const save = document.createElement('button')
+    save.type = 'button'
+    save.textContent = 'Save folders'
+    const result = document.createElement('p')
+    result.className = 'result'
+    result.setAttribute('role', 'status')
+    input.addEventListener('input', () => {
+      entry.edited = true
+      result.textContent = ''
+    })
+    save.addEventListener('click', async () => {
+      save.disabled = true
+      result.className = 'result'
+      try {
+        const value = input.value.trim()
+        const problems = await checkFolders(value)
+        if (problems.length > 0) {
+          result.classList.add('wrong')
+          result.textContent = problems.join(' ')
+          return
+        }
+        await settings.set(option.key, value)
+        entry.edited = false
+        result.textContent = 'Saved.'
+        onFolders()
+      } catch (error) {
+        result.classList.add('wrong')
+        result.textContent = `Could not save: ${error.message}`
+      } finally {
+        save.disabled = false
+      }
+    })
+    const entry = { option, input, edited: false }
+    row.append(label, input, note, save, result)
+    panel.append(row)
+    inputs.set(option.key, entry)
+  }
+
   for (const option of optionsFor(split)) {
     if (option.group) {
       const heading = document.createElement('h2')
       heading.textContent = option.group
       panel.append(heading)
+      continue
+    }
+    if (option.placeholder) {
+      addFolders(option)
       continue
     }
     const row = document.createElement('label')
@@ -101,10 +174,10 @@ export function setupSettings({ toggle, panel, settings, split, onRebuild }) {
   }
   const more = document.createElement('p')
   more.className = 'more'
-  more.textContent = "SSH folders, the output folder, shell escape and the rest are in Orca's Settings, under LaTeX Preview."
+  more.textContent = "The output folder, shell escape and the rest are in Orca's Settings, under LaTeX Preview."
   panel.append(problem, more)
 
-  async function open() {
+  async function open(key) {
     problem.textContent = ''
     panel.hidden = false
     toggle.setAttribute('aria-expanded', 'true')
@@ -113,7 +186,10 @@ export function setupSettings({ toggle, panel, settings, split, onRebuild }) {
     } catch (error) {
       problem.textContent = `Could not read the settings: ${error.message}`
     }
-    if (!panel.hidden) panel.querySelector('input, select')?.focus()
+    if (panel.hidden) return
+    const target = inputs.get(key)?.input ?? panel.querySelector('input, select')
+    target?.focus()
+    if (key) target?.scrollIntoView({ block: 'center' })
   }
   function close() {
     panel.hidden = true
@@ -136,4 +212,5 @@ export function setupSettings({ toggle, panel, settings, split, onRebuild }) {
   settings.onDidChange?.(({ key }) => {
     if (!panel.hidden && inputs.has(key)) void read(key).catch(() => {})
   })
+  return { open: (key) => void open(key) }
 }

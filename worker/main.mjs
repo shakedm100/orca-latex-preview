@@ -733,6 +733,8 @@ export default async function activate(orca) {
     return { ok: true }
   })
 
+  orca.panels.handle('latex.checkFolders', async ({ folders }) => ({ problems: parseSshFolders(folders).problems }))
+
   orca.panels.handle('latex.attach', async (input, { panel } = {}) => {
     const { path: chosen, workspaceId } = input
     const text = takeText(input)

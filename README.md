@@ -112,8 +112,8 @@ path; it may be outside your workspaces, or in one of your **SSH folders** (belo
 ### Documents on SSH hosts (off by default)
 
 The plugin works on this machine's workspaces and connects nowhere by itself. To preview
-documents that live on an SSH host, list their folders under **SSH folders** in the plugin's
-settings, one per line:
+documents that live on an SSH host, list their folders under **SSH folders**, from the gear in the
+toolbar or in the plugin's settings, one per line:
 
 ```
 myserver:/home/me/paper
@@ -196,8 +196,8 @@ the system's TeX; the view says so and suggests TinyTeX in your home folder.
 ## Settings
 
 The gear in the toolbar turns the everyday ones on and off where you work: following the PDF,
-Copilot suggestions, compiling as you type, the precompiled preamble, latexmk, the engine and
-copying the PDF to an SSH host. All of them are in Orca's Settings, under the plugin. A change in
+Copilot suggestions, compiling as you type, the precompiled preamble, latexmk, the engine,
+the SSH folders and copying the PDF to an SSH host. All of them are in Orca's Settings, under the plugin. A change in
 either place applies to every open view.
 
 | Setting | Default | |

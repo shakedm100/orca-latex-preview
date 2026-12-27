@@ -22,7 +22,7 @@ test('what sends text away or writes on a host is off by default', () => {
 })
 
 test('settings that let a document run commands are not in the panel', () => {
-  for (const key of ['shellEscape', 'trustProjectLatexmkrc', 'sshFolders']) assert.ok(!options.some((option) => option.key === key), key)
+  for (const key of ['shellEscape', 'trustProjectLatexmkrc', 'texBinDir']) assert.ok(!options.some((option) => option.key === key), key)
 })
 
 test('the PDF view leaves out what only the source pane has', () => {

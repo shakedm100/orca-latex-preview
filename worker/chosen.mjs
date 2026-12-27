@@ -27,13 +27,16 @@ export async function locateChosen(typed, { workspaces = [], copy = async () => 
   if (!name.toLowerCase().endsWith('.tex')) throw refused('Pick a .tex file.')
   const file = path.resolve(name)
   if (await isFile(file)) return { file, workspace: null }
+  let host = null
   for (const workspace of workspaces) {
     if (!workspace.remote) continue
     const rel = path.posix.relative(workspace.remote.path, path.posix.normalize(name))
     if (!rel || rel.startsWith('..') || path.posix.isAbsolute(rel)) continue
+    host = workspace.remote.host?.name ?? 'the SSH host'
     await copy(workspace)
     const copied = path.join(workspace.path, ...rel.split('/'))
     if (await isFile(copied)) return { file: copied, workspace }
   }
-  throw refused(`No file at ${name}`)
+  if (host) throw refused(`No file at ${name} on ${host}`)
+  throw refused(`No file at ${name} on this computer. If it is on a server, add its folder under SSH folders first.`)
 }

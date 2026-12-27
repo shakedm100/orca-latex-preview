@@ -386,6 +386,16 @@ function showChoices(candidates, problems = []) {
   problem.className = 'problem'
   problem.setAttribute('role', 'alert')
   list.append(form, problem)
+  if (settingsPanel) {
+    const ssh = document.createElement('p')
+    ssh.className = 'ssh'
+    const add = document.createElement('button')
+    add.type = 'button'
+    add.textContent = 'Add an SSH folder…'
+    add.addEventListener('click', () => settingsPanel.open('sshFolders'))
+    ssh.append('Is the file on a server? ', add)
+    list.append(ssh)
+  }
   els.empty.append(list)
 }
 
@@ -729,12 +739,19 @@ document.addEventListener('keydown', (event) => {
 
 // ------------------------------------------------------------------ settings
 
-setupSettings({
+const settingsPanel = setupSettings({
   toggle: els.settingsToggle,
   panel: els.settings,
   settings: orca.settings,
   split: MODE === 'split',
-  onRebuild: () => void recompile()
+  onRebuild: () => void recompile(),
+  checkFolders: async (folders) => (await request('latex.checkFolders', { folders })).problems,
+  // Still looking for the file: it may be in the folder just added.
+  onFolders: async () => {
+    if (app.sessionId || app.attaching || !app.doc) return
+    setStatus('compiling', 'Looking in the SSH folders…')
+    if (await attach()) void poll()
+  }
 })
 
 async function readFollowPdf() {
