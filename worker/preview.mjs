@@ -40,19 +40,30 @@ function latexmkInputs(build, database, pdfPath, pdfTime) {
   return inputs
 }
 
+// latexmk's checksum of `content`. Perl on Windows reads files as text for it, binary ones too,
+// so there it is the checksum with LF line ends.
+function hasChecksum(content, checksum) {
+  const md5 = (data) => createHash('md5').update(data).digest('hex')
+  const bytes = Buffer.from(content)
+  if (md5(bytes) === checksum) return true
+  return bytes.includes('\r\n') && md5(Buffer.from(bytes.toString('latin1').replaceAll('\r\n', '\n'), 'latin1')) === checksum
+}
+
 async function matchesInput(build, file, recorded) {
   const overlay = build.overlays.get(file)
   // Use the same content checksum as latexmk, including for unsaved text.
-  if (overlay !== undefined) return createHash('md5').update(overlay).digest('hex') === recorded.checksum
+  if (overlay !== undefined) return hasChecksum(overlay, recorded.checksum)
   const info = await stat(file)
   if (!info.isFile() || info.size !== recorded.size) return false
-  // Compare project sources by content even on volumes with coarse timestamps.
+  // Compare project sources by content even on volumes with coarse timestamps. For the rest an
+  // equal time is enough; another one is not a change yet, since some Perls on Windows (Strawberry)
+  // give latexmk whole seconds only, for every file.
   const inProject = file.startsWith(build.projectDir + path.sep)
   if (!inProject || !/\.(tex|ltx|cls|sty|bib|bst|cfg|def)$/i.test(file)) {
     if (Math.abs(info.mtimeMs - recorded.mtime) < 0.01) return true
-    if (!inProject || info.size > 16 * 1024 * 1024) return false
+    if (info.size > 16 * 1024 * 1024) return false
   }
-  return createHash('md5').update(await readFile(file)).digest('hex') === recorded.checksum
+  return hasChecksum(await readFile(file), recorded.checksum)
 }
 
 // A direct engine run has a recorder file but no latexmk database. Only reuse
