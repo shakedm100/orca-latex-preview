@@ -1,11 +1,10 @@
-// Workspaces on SSH hosts. The build runs on this machine, so the plugin copies the remote
-// workspace's TeX sources and figures into its cache with OpenSSH (rsync, or tar when rsync is
-// missing) and compiles that copy. Orca's plugin API names a remote workspace's host but not how
-// to reach it, so the connection settings come from the SSH hosts saved in Orca's profile.
+// Folders on SSH hosts, which the person lists in the plugin's settings; none are listed at first,
+// and then nothing here runs. The build runs on this machine, so the plugin copies a folder's TeX
+// sources and figures into its cache with OpenSSH (rsync, or tar when rsync is missing) and
+// compiles that copy. How to log in is OpenSSH's business (~/.ssh/config): the plugin reads no
+// connection settings, from Orca or elsewhere.
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 
 /** Folders never copied: the same ones the local scan skips. Hidden folders are skipped too. */
@@ -20,245 +19,61 @@ const BUILD_EXTS = [
 const BUILD_NAMES = ['latexmkrc', '.latexmkrc']
 const MAX_FILE = '50M'
 
-/** `ssh:<target id>` hosts only; other kinds (paired runtimes) have no SSH target. */
-export function sshTargetId(hostId) {
-  if (typeof hostId !== 'string' || !hostId.startsWith('ssh:')) return null
-  try {
-    return decodeURIComponent(hostId.slice(4)) || null
-  } catch {
-    return null
-  }
-}
+// ------------------------------------------------------------------ the folders in the settings
 
-// ------------------------------------------------------------------ Orca's saved SSH hosts
-
-/** Orca's user data folder on each OS (Electron's `userData` for the app named "orca"). */
-export function orcaDataDirs(platform = process.platform, env = process.env, home = os.homedir()) {
-  const bases =
-    platform === 'win32'
-      ? [env.APPDATA, env.USERPROFILE && path.join(env.USERPROFILE, 'AppData', 'Roaming')]
-      : platform === 'darwin'
-        ? [path.join(home, 'Library', 'Application Support')]
-        : [env.XDG_CONFIG_HOME, path.join(home, '.config')]
-  const dirs = []
-  for (const base of bases) {
-    if (!base) continue
-    for (const name of ['orca', 'Orca']) {
-      const dir = path.join(base, name)
-      if (!dirs.includes(dir)) dirs.push(dir)
-    }
-  }
-  return dirs
-}
-
-async function readJson(file) {
-  try {
-    return JSON.parse(await readFile(file, 'utf8'))
-  } catch {
-    return null
-  }
-}
-
-/** The `sshTargets` document of Orca's profile database, read only. */
-async function targetsFromDatabase(file) {
-  if (!existsSync(file)) return null
-  let db
-  try {
-    const { DatabaseSync } = await import('node:sqlite')
-    db = new DatabaseSync(file, { readOnly: true })
-    const row = db.prepare('SELECT payload FROM profile_state_documents WHERE domain = ?').get('sshTargets')
-    const targets = row ? JSON.parse(row.payload) : null
-    return Array.isArray(targets) ? targets : null
-  } catch {
-    return null
-  } finally {
-    try {
-      db?.close()
-    } catch {
-      // Already closed.
-    }
-  }
-}
+const HOST = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/ // never a leading "-", which ssh would read as an option
+const USER = /^[A-Za-z0-9_][A-Za-z0-9._+-]*$/
 
 /**
- * The SSH hosts saved in Orca's active profile, by id. Newer Orca keeps them in
- * `profiles/<id>/profile-state.db`; older builds in `orca-data.json`.
+ * The folders of the `sshFolders` setting, one per line: `host:/folder`, `user@host:/folder` or
+ * `ssh://user@host:port/folder`. Empty lines and lines starting with # are skipped; lines that
+ * cannot be read are described in `problems`.
  */
-export async function readSshTargets(dirs = orcaDataDirs()) {
-  const found = new Map()
-  for (const dir of dirs) {
-    const index = await readJson(path.join(dir, 'orca-profile-index.json'))
-    const profile = typeof index?.activeProfileId === 'string' ? index.activeProfileId : 'local-default'
-    const profileDir = path.join(dir, 'profiles', profile)
-    const targets =
-      (await targetsFromDatabase(path.join(profileDir, 'profile-state.db'))) ??
-      (await readJson(path.join(profileDir, 'orca-data.json')))?.sshTargets ??
-      (await readJson(path.join(dir, 'orca-data.json')))?.sshTargets
-    if (!Array.isArray(targets)) continue
-    for (const target of targets) {
-      if (target && typeof target.id === 'string' && !found.has(target.id)) found.set(target.id, target)
+export function parseSshFolders(text) {
+  const folders = []
+  const problems = []
+  const seen = new Set()
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const match =
+      /^ssh:\/\/(?:(?<user>[^@/]+)@)?(?<name>[^:/@]+)(?::(?<port>\d+))?(?<folder>\/.*)$/i.exec(line) ??
+      /^(?:(?<user>[^@/:]+)@)?(?<name>[^:/@]+):(?<folder>\/.*)$/.exec(line)
+    const { user = null, name = '', port, folder = '' } = match?.groups ?? {}
+    const portNumber = port === undefined ? null : Number(port)
+    if (!match || !HOST.test(name) || (user && !USER.test(user)) || (portNumber !== null && (portNumber < 1 || portNumber > 65535))) {
+      problems.push(`SSH folders: cannot read "${line}"; write host:/full/path/of/the/folder`)
+      continue
     }
+    const remotePath = path.posix.normalize(folder).replace(/\/+$/, '')
+    if (!remotePath) {
+      problems.push(`SSH folders: "${line}" is the whole disk; name a project folder`)
+      continue
+    }
+    const host = { id: `${user ? `${user}@` : ''}${name}${portNumber ? `:${portNumber}` : ''}`, name, user, port: portNumber }
+    const key = `${host.id}\0${remotePath}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    folders.push({ host, path: remotePath })
   }
-  return found
-}
-
-// ------------------------------------------------------------------ Orca servers on SSH hosts
-
-/**
- * The `orca` CLI. A host running its own Orca server (an "environment", as Orca sets up on an SSH
- * host) keeps its workspaces there, and the plugin API lists only this machine's; the CLI can
- * list both. On Linux it is `orca-ide`, since GNOME's screen reader owns `orca`.
- */
-export function orcaCliCandidates({ platform = process.platform, env = process.env, home = os.homedir(), dirs = orcaDataDirs(platform, env, home) } = {}) {
-  const pathDirs = String(env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean)
-  if (platform === 'linux') {
-    return [
-      ...dirs.map((dir) => path.join(dir, 'linux-orca-cli-shim', 'orca')),
-      ...pathDirs.map((dir) => path.join(dir, 'orca-ide')),
-      path.join(home, '.local', 'bin', 'orca-ide')
-    ]
-  }
-  if (platform === 'darwin') {
-    return ['/usr/local/bin/orca', path.join(home, '.local', 'bin', 'orca'), '/Applications/Orca.app/Contents/Resources/bin/orca']
-  }
-  if (platform === 'win32') {
-    const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
-    return [...pathDirs.map((dir) => path.join(dir, 'orca.exe')), path.join(local, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')]
-  }
-  return []
-}
-
-async function orcaCli(cli, args) {
-  const result = await run(cli, [...args, '--json'], { timeoutMs: 20_000 })
-  let answer
-  try {
-    answer = JSON.parse(result.stdout)
-  } catch {
-    throw new Error(`orca ${args.join(' ')}: ${trimError(result.stderr || result.stdout) || `exit code ${result.code}`}`)
-  }
-  if (!answer.ok) throw new Error(`orca ${args.join(' ')}: ${answer.error?.message ?? 'failed'}`)
-  return answer.result
-}
-
-/**
- * The workspaces of every Orca server that runs on an SSH host, as `workspace.list` would give
- * them, with `hostId` naming the SSH host so they are copied like any SSH workspace. Servers that
- * are not reachable are skipped.
- */
-export async function listEnvironmentWorkspaces({ candidates = orcaCliCandidates(), log = () => {} } = {}) {
-  const cli = candidates.find((file) => existsSync(file))
-  if (!cli) return []
-  const { environments = [] } = await orcaCli(cli, ['environment', 'list'])
-  const lists = await Promise.all(
-    environments
-      .filter((environment) => environment.orcadDeployment?.sshTargetId)
-      .map(async (environment) => {
-        try {
-          const { worktrees = [] } = await orcaCli(cli, ['worktree', 'list', '--environment', environment.id, '--limit', '500'])
-          // `local` there means the server's own machine; anything else is out of reach.
-          return worktrees
-            .filter((worktree) => !worktree.hostId || worktree.hostId === 'local')
-            .map((worktree) => ({
-              id: `environment:${environment.id}:${worktree.id}`,
-              kind: 'worktree',
-              name: worktree.displayName || path.posix.basename(worktree.path),
-              path: worktree.path,
-              branch: worktree.branch ? String(worktree.branch).replace(/^refs\/heads\//, '') : null,
-              hostId: `ssh:${encodeURIComponent(environment.orcadDeployment.sshTargetId)}`,
-              environment: environment.name
-            }))
-        } catch (error) {
-          log(`cannot list the workspaces of ${environment.name}: ${error.message}`)
-          return []
-        }
-      })
-  )
-  return lists.flat()
+  return { folders, problems }
 }
 
 // ------------------------------------------------------------------ ssh command line
 
-const expandHome = (file, home) => (file && file.startsWith('~') ? path.join(home, file.slice(1)) : file)
-
-/**
- * Orca starts plugin workers without SSH_AUTH_SOCK, so a key that lives only in an agent needs
- * the agent's socket found again: the host's IdentityAgent, else the usual places.
- */
-export async function findAgentSocket(target, { env = process.env, home = os.homedir(), platform = process.platform } = {}) {
-  const own = expandHome(target?.identityAgent, home)
-  if (own && own !== 'none' && !own.startsWith('$')) return own
-  if (env.SSH_AUTH_SOCK) return env.SSH_AUTH_SOCK
-  if (platform === 'win32') return null // OpenSSH for Windows uses its named pipe without a variable
-  const candidates = [path.join(home, '.1password', 'agent.sock')]
-  if (platform === 'darwin') {
-    try {
-      for (const name of await readdir('/private/tmp')) {
-        if (name.startsWith('com.apple.launchd.')) candidates.push(path.join('/private/tmp', name, 'Listeners'))
-      }
-    } catch {
-      // No launchd folders.
-    }
-  } else if (typeof process.getuid === 'function') {
-    const runtime = env.XDG_RUNTIME_DIR || `/run/user/${process.getuid()}`
-    candidates.unshift(
-      path.join(runtime, 'ssh-agent.socket'),
-      path.join(runtime, 'gcr', 'ssh'),
-      path.join(runtime, 'keyring', 'ssh'),
-      path.join(runtime, 'openssh_agent')
-    )
-  }
-  return candidates.find((socket) => existsSync(socket)) ?? null
-}
-
-/**
- * The options and destination for `ssh`, from an Orca SSH host. A host imported from
- * ~/.ssh/config is reached by its alias, so OpenSSH applies the same config Orca read.
- */
-export function sshArgs(target, { controlDir = null, platform = process.platform, home = os.homedir() } = {}) {
+/** The options and destination for `ssh`. The rest (keys, agent, jump hosts) is in ~/.ssh/config. */
+export function sshArgs(host, { controlDir = null, platform = process.platform } = {}) {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2']
   // `%C` is 40 characters, and a socket path must stay under about 104 bytes (macOS).
   if (controlDir && platform !== 'win32' && Buffer.byteLength(controlDir) + 41 < 100) {
     // One connection shared by the copies that follow, kept for 10 minutes.
     args.push('-o', 'ControlMaster=auto', '-o', `ControlPath=${path.join(controlDir, '%C')}`, '-o', 'ControlPersist=600')
   }
-  const port = Number(target.port)
-  if (port && port !== 22) args.push('-p', String(port))
-  if (target.username) args.push('-l', String(target.username))
-  const identity = expandHome(target.identityFile, home)
-  if (identity) args.push('-i', identity)
-  if (target.identitiesOnly) args.push('-o', 'IdentitiesOnly=yes')
-  if (target.jumpHost) args.push('-J', String(target.jumpHost))
-  if (target.proxyCommand) args.push('-o', `ProxyCommand=${target.proxyCommand}`)
-  // A host added by hand is at the address saved with it, as Orca treats it: its alias may be
-  // only a name, with no entry in ~/.ssh/config.
-  if (target.source === 'manual' && target.host && target.configHost && target.configHost !== target.host) {
-    args.push('-o', `Hostname=${String(target.host).replace(/%/g, '%%')}`)
-  }
-  const destination = String(target.configHost || target.host || '')
-  if (!destination || destination.startsWith('-')) throw new Error(`SSH host "${target.label ?? target.id}" has no address.`)
-  args.push('--', destination)
+  if (host.port) args.push('-p', String(host.port))
+  if (host.user) args.push('-l', host.user)
+  if (!HOST.test(host.name)) throw new Error(`"${host.name}" is not an SSH host name.`)
+  args.push('--', host.name)
   return args
-}
-
-/** The other saved hosts that log in to `target`'s account: same address, port, user and proxy. */
-export function sameAccount(target, targets) {
-  const key = ({ host, port, username, jumpHost, proxyCommand }) =>
-    JSON.stringify([String(host ?? '').trim().toLowerCase(), Number(port) || 22, username, jumpHost || null, proxyCommand || null])
-  if (!target.host || !target.username) return []
-  return targets.filter((other) => other.id !== target.id && key(other) === key(target))
-}
-
-/**
- * The first of `targets` whose login works without a prompt; `probe` runs ssh for one. Goes on to
- * the next only when a login is refused, since a host that is down is down for all. Null: none.
- */
-export async function chooseLogin(targets, probe) {
-  for (const target of targets) {
-    const { code, stderr } = await probe(target)
-    if (code === 0) return target
-    if (!/Permission denied|Too many authentication failures/i.test(stderr)) return null
-  }
-  return null
 }
 
 // ------------------------------------------------------------------ copying
@@ -340,9 +155,9 @@ async function pruneLocal(localPath, keep, scope) {
 /** rsync's -e takes one string; quotes keep a path with spaces in one argument. */
 const rshString = (args) => ['ssh', ...args].map((arg) => (/[\s"']/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg)).join(' ')
 
-function run(command, args, { env, signal, input, timeoutMs = 120_000 } = {}) {
+function run(command, args, { signal, input, timeoutMs = 120_000 } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { env, signal, windowsHide: true, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
+    const child = spawn(command, args, { signal, windowsHide: true, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
     if (input) {
       child.stdin.on('error', () => {}) // the command ended early: its exit code says why
       child.stdin.end(input)
@@ -375,10 +190,10 @@ export const extractTar = (localPath, options = {}) =>
   spawn('tar', ['-xf', '-'], { ...options, cwd: localPath, windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] })
 
 /** `ssh ... remote command | tar -x` into `localPath`. */
-function tarCopy({ ssh, env, remotePath, localPath, scope, signal, exclude }) {
+function tarCopy({ ssh, remotePath, localPath, scope, signal, exclude }) {
   return new Promise((resolve, reject) => {
-    const source = spawn('ssh', [...ssh, tarCommand(remotePath, scope, exclude)], { env, signal, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-    const sink = extractTar(localPath, { env, signal })
+    const source = spawn('ssh', [...ssh, tarCommand(remotePath, scope, exclude)], { signal, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const sink = extractTar(localPath, { signal })
     let stderr = ''
     const keep = (chunk) => {
       if (stderr.length < 20_000) stderr += chunk
@@ -402,6 +217,14 @@ function tarCopy({ ssh, env, remotePath, localPath, scope, signal, exclude }) {
       else resolve({ code: sourceCode || code, stderr })
     })
   })
+}
+
+async function readJson(file) {
+  try {
+    return JSON.parse(await readFile(file, 'utf8'))
+  } catch {
+    return null
+  }
 }
 
 /** Touched after each copy; hidden, so neither rsync nor the tar pruning ever removes it. */
@@ -449,107 +272,61 @@ const trimError = (text) => text.trim().split('\n').slice(-3).join(' ').slice(0,
  */
 export function createRemoteMirror({ cacheRoot, log = () => {} }) {
   const controlDir = path.join(cacheRoot, 'ssh')
-  let targetsAt = 0
-  let targets = new Map()
   const noRsync = new Set() // hosts (or 'local') without rsync: use tar
   const unreachable = new Map() // host id -> { at, message }
   const inFlight = new Map() // local path -> promise
-  const logins = new Map() // saved hosts of one account, as JSON -> promise of the one to log in with
 
-  async function targetFor(hostId) {
-    const id = sshTargetId(hostId)
-    if (!id) throw new Error(`Workspaces on ${hostId} cannot be read by plugins.`)
-    if (!targets.has(id) || Date.now() - targetsAt > 30_000) {
-      targets = await readSshTargets()
-      targetsAt = Date.now()
-    }
-    const target = targets.get(id)
-    if (!target) throw new Error(`Could not find the settings of SSH host ${id} in Orca's profile.`)
-    return target
-  }
-
-  async function commandFor(target) {
-    const env = { ...process.env }
-    const agent = await findAgentSocket(target)
-    if (agent) env.SSH_AUTH_SOCK = agent
-    return { env, ssh: sshArgs(target, { controlDir }) }
-  }
-
-  /**
-   * The saved host to log in with. Orca can ask for a password and a copy in the background
-   * cannot, so when a host has no key but another saved one for the same account does, use that.
-   */
-  async function loginFor(target) {
-    const others = sameAccount(target, [...targets.values()])
-    if (others.length === 0) return target
-    const key = JSON.stringify([target, ...others])
-    if (!logins.has(key)) {
-      const choice = chooseLogin([target, ...others], async (candidate) => {
-        const { env, ssh } = await commandFor(candidate)
-        return run('ssh', [...ssh, 'exit 0'], { env, timeoutMs: 30_000 })
-      })
-      logins.set(key, choice)
-      const forget = () => logins.delete(key)
-      choice.then((found) => {
-        if (!found) forget()
-        else if (found !== target) log(`logging in to ${target.label || target.host} with the settings of ${found.label || found.configHost}`)
-      }, forget)
-    }
-    return (await logins.get(key)) ?? target
-  }
-
-  async function connection(hostId) {
-    const target = await targetFor(hostId)
+  async function connection(host) {
     await mkdir(controlDir, { recursive: true })
-    return { target, ...(await commandFor(await loginFor(target))) }
+    return sshArgs(host, { controlDir })
   }
 
-  async function copy({ hostId, remotePath, localPath, scope, signal, exclude }) {
-    const { target, env, ssh } = await connection(hostId)
+  async function copy({ host, remotePath, localPath, scope, signal, exclude }) {
+    const ssh = await connection(host)
     await mkdir(localPath, { recursive: true })
-    const name = target.label || target.configHost || target.host
-    if (!noRsync.has('local') && !noRsync.has(hostId)) {
+    const { name } = host
+    if (!noRsync.has('local') && !noRsync.has(host.id)) {
       const source = `${ssh[ssh.length - 1]}:${remotePath.replace(/\/+$/, '')}/`
       // --delete removes files gone from the host; the filters keep it to the files copied.
       const args = ['-rt', '--delete', '--protect-args', `--max-size=${MAX_FILE}`, '--timeout=60', '-e', rshString(ssh.slice(0, -2)), ...rsyncFilters(scope, exclude), source, `${localPath}${path.sep}`]
       try {
-        const result = await run('rsync', args, { env, signal })
+        const result = await run('rsync', args, { signal })
         // 24: files vanished while copying, which a later sync settles.
         if (result.code === 0 || result.code === 24) return
         // 12 or 127 with "command not found": the host has no rsync.
         if (!/rsync: (command )?not found|command not found|No such file or directory.*rsync/i.test(result.stderr)) {
           throw new Error(`Could not copy from ${name}: ${trimError(result.stderr) || `rsync exited with ${result.code}`}`)
         }
-        noRsync.add(hostId)
+        noRsync.add(host.id)
       } catch (error) {
         if (error.code !== 'ENOENT') throw error
         noRsync.add('local')
       }
       log(`rsync unavailable for ${name}; copying with tar`)
     }
-    const result = await tarCopy({ ssh, env, remotePath, localPath, scope, signal, exclude })
+    const result = await tarCopy({ ssh, remotePath, localPath, scope, signal, exclude })
     if (result.code !== 0) throw new Error(`Could not copy from ${name}: ${trimError(result.stderr) || `exit code ${result.code}`}`)
     // tar only adds files: list the host's and drop the local ones it no longer has.
-    const listing = await run('ssh', [...ssh, findCommand(remotePath, scope, exclude)], { env, signal })
+    const listing = await run('ssh', [...ssh, findCommand(remotePath, scope, exclude)], { signal })
     // Excluded files are kept, as rsync keeps them.
     if (listing.code === 0) await pruneLocal(localPath, [...listing.stdout.split('\n').filter(Boolean), ...exclude.map((rel) => `./${rel}`)], scope)
   }
 
   /** Brings `localPath` up to date with the remote folder; concurrent calls share one copy. */
-  async function sync({ hostId, remotePath, localPath, scope = 'full', signal, exclude = [] }) {
+  async function sync({ host, remotePath, localPath, scope = 'full', signal, exclude = [] }) {
     const key = `${localPath}|${scope}`
     const running = inFlight.get(key)
     if (running) return running
-    const recentFailure = unreachable.get(hostId)
+    const recentFailure = unreachable.get(host.id)
     if (recentFailure && Date.now() - recentFailure.at < 60_000) throw new Error(recentFailure.message)
-    const job = copy({ hostId, remotePath, localPath, scope, signal, exclude })
+    const job = copy({ host, remotePath, localPath, scope, signal, exclude })
       .then(() => {
-        unreachable.delete(hostId)
+        unreachable.delete(host.id)
         return markUsed(localPath)
       })
       .catch((error) => {
         if (/Could not resolve|timed out|Connection refused|Permission denied|Host key|No route/i.test(error.message)) {
-          unreachable.set(hostId, { at: Date.now(), message: error.message })
+          unreachable.set(host.id, { at: Date.now(), message: error.message })
         }
         throw error
       })
@@ -559,18 +336,18 @@ export function createRemoteMirror({ cacheRoot, log = () => {} }) {
   }
 
   /** Writes `bytes` to `remoteFile` (an absolute path on the host). */
-  async function upload({ hostId, remoteFile, bytes, signal }) {
-    const { target, env, ssh } = await connection(hostId)
-    const result = await run('ssh', [...ssh, uploadCommand(remoteFile)], { env, signal, input: bytes })
+  async function upload({ host, remoteFile, bytes, signal }) {
+    const ssh = await connection(host)
+    const result = await run('ssh', [...ssh, uploadCommand(remoteFile)], { signal, input: bytes })
     if (result.code !== 0) {
-      throw new Error(`Could not write ${path.posix.basename(remoteFile)} on ${target.label || target.host}: ${trimError(result.stderr) || `exit code ${result.code}`}`)
+      throw new Error(`Could not write ${path.posix.basename(remoteFile)} on ${host.name}: ${trimError(result.stderr) || `exit code ${result.code}`}`)
     }
   }
 
   /** The size of `remoteFile` on the host, or null when it is missing or unreadable. */
-  async function remoteSize({ hostId, remoteFile, signal }) {
-    const { env, ssh } = await connection(hostId)
-    const result = await run('ssh', [...ssh, `wc -c < ${shellQuote(remoteFile)}`], { env, signal, timeoutMs: 30_000 })
+  async function remoteSize({ host, remoteFile, signal }) {
+    const ssh = await connection(host)
+    const result = await run('ssh', [...ssh, `wc -c < ${shellQuote(remoteFile)}`], { signal, timeoutMs: 30_000 })
     const size = Number.parseInt(result.stdout.trim(), 10)
     return result.code === 0 && Number.isFinite(size) ? size : null
   }
@@ -578,13 +355,13 @@ export function createRemoteMirror({ cacheRoot, log = () => {} }) {
   // What was last uploaded where, kept across restarts: { [host + file]: { inputs, size, at } }.
   const uploadsFile = path.join(cacheRoot, 'uploads.json')
   let uploads = null
-  async function uploadRecord(hostId, remoteFile) {
+  async function uploadRecord(host, remoteFile) {
     uploads ??= (await readJson(uploadsFile)) ?? {}
-    return uploads[`${hostId}\0${remoteFile}`] ?? null
+    return uploads[`${host.id}\0${remoteFile}`] ?? null
   }
-  async function rememberUpload(hostId, remoteFile, record) {
+  async function rememberUpload(host, remoteFile, record) {
     uploads ??= (await readJson(uploadsFile)) ?? {}
-    uploads[`${hostId}\0${remoteFile}`] = { ...record, at: Date.now() }
+    uploads[`${host.id}\0${remoteFile}`] = { ...record, at: Date.now() }
     // Only the 500 most recent, so the file stays small.
     const kept = Object.entries(uploads).sort((a, b) => b[1].at - a[1].at).slice(0, 500)
     uploads = Object.fromEntries(kept)
@@ -592,11 +369,5 @@ export function createRemoteMirror({ cacheRoot, log = () => {} }) {
     await writeFile(uploadsFile, JSON.stringify(uploads)).catch(() => {})
   }
 
-  /** The name Orca shows for an SSH host. */
-  async function hostName(hostId) {
-    const target = await targetFor(hostId)
-    return target.label || target.configHost || target.host
-  }
-
-  return { sync, upload, remoteSize, uploadRecord, rememberUpload, hostName, targetFor }
+  return { sync, upload, remoteSize, uploadRecord, rememberUpload }
 }

@@ -3,8 +3,9 @@
 // unsaved) text over the project files and hands the PDF back in chunks.
 //
 // Orca gives custom editors the document text but never its path, so `latex.attach` finds the
-// file by matching that text against the .tex files of the workspaces. A workspace on an SSH host
-// is copied into the cache first (remote.mjs) and built from that copy.
+// file by matching that text against the .tex files of the workspaces. Folders on SSH hosts take part
+// only when the person lists them in the settings; one is copied into the cache first (remote.mjs)
+// and built from that copy.
 import { createHash, randomUUID } from 'node:crypto'
 import { watch } from 'node:fs'
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -16,7 +17,7 @@ import { inputsDigest } from './inputs.mjs'
 import { createPreambleCache } from './preamble.mjs'
 import { chooseEngine, resolveRoot, scanTex } from './discover.mjs'
 import { scanProject } from './project.mjs'
-import { createRemoteMirror, listEnvironmentWorkspaces, pruneStaleCopies, sshTargetId } from './remote.mjs'
+import { createRemoteMirror, parseSshFolders, pruneStaleCopies } from './remote.mjs'
 import { createSynctex, samePath } from './synctex.mjs'
 import { detectTools } from './tools.mjs'
 
@@ -76,37 +77,40 @@ export default async function activate(orca) {
 
   // ------------------------------------------------------------------ workspaces and files
 
-  // Workspaces of Orca servers on SSH hosts, which `workspace.list` leaves out (see remote.mjs).
-  let environmentList = { at: 0, workspaces: [] }
-  async function environmentWorkspaces() {
-    if (Date.now() - environmentList.at < INDEX_TTL_MS) return environmentList.workspaces
-    const workspaces = await listEnvironmentWorkspaces({ log: (message) => orca.log(message) }).catch((error) => {
-      orca.log(`cannot list the workspaces of Orca servers: ${error.message}`)
-      return []
-    })
-    environmentList = { at: Date.now(), workspaces }
-    return workspaces
-  }
+  /** The folders on SSH hosts listed in the settings: none unless the person adds one. */
+  const sshFolders = async () => parseSshFolders(await setting('sshFolders', ''))
 
   async function workspaces() {
-    if (!orca.host.has('workspace.list')) return { focused: null, all: [] }
-    const [list, context, extra] = await Promise.all([
+    if (!orca.host.has('workspace.list')) return { focused: null, all: [], problems: [] }
+    const [list, context, ssh] = await Promise.all([
       orca.host.call('workspace.list', {}),
       orca.host.has('workspace.readContext') ? orca.host.call('workspace.readContext', {}).catch(() => null) : null,
-      environmentWorkspaces()
+      sshFolders()
     ])
     // This machine's folders are read in place. A folder on an SSH host is read from a copy in the
-    // cache: `path` is that copy, `remote` says where it comes from. Paired hosts are skipped.
-    const usable = []
-    for (const workspace of [...list.workspaces, ...extra]) {
-      if (!workspace.hostId || workspace.hostId === 'local') usable.push(workspace)
-      else if (sshTargetId(workspace.hostId)) {
-        usable.push({
-          ...workspace,
-          path: path.join(CACHE_ROOT, 'remote', hash(`${workspace.hostId}\0${workspace.path}`).slice(0, 16)),
-          remote: { hostId: workspace.hostId, path: workspace.path }
-        })
-      }
+    // cache: `path` is that copy, `remote` says where it comes from.
+    const usable = list.workspaces.filter((workspace) => !workspace.hostId || workspace.hostId === 'local')
+    const onSsh = list.workspaces.filter((workspace) => String(workspace.hostId).startsWith('ssh:'))
+    for (const folder of ssh.folders) {
+      // Orca's own entry for the folder, which can open its files. Orca does not say which host it
+      // is on, so only a path that one workspace has counts.
+      const known = onSsh.filter((workspace) => path.posix.normalize(workspace.path).replace(/\/+$/, '') === folder.path)
+      const entry = known.length === 1 ? known[0] : null
+      usable.push({
+        id: entry?.id ?? `ssh-folder:${folder.host.id}:${folder.path}`,
+        name: entry?.name ?? path.posix.basename(folder.path),
+        branch: entry?.branch ?? null,
+        openable: entry !== null,
+        path: path.join(CACHE_ROOT, 'remote', hash(`${folder.host.id}\0${folder.path}`).slice(0, 16)),
+        remote: folder
+      })
+    }
+    const problems = [...ssh.problems]
+    const covered = (workspace) => ssh.folders.some((folder) => `${workspace.path}/`.startsWith(`${folder.path}/`))
+    const left = onSsh.filter((workspace) => !covered(workspace))
+    if (left.length > 0) {
+      const names = left.slice(0, 3).map((workspace) => workspace.name).join(', ')
+      problems.push(`${names}${left.length > 3 ? ` and ${left.length - 3} more` : ''}: on an SSH host, which the plugin reads only if you add the folder to "SSH folders" in its settings`)
     }
     let focused = null
     if (context) {
@@ -116,12 +120,12 @@ export default async function activate(orca) {
     // The focused workspace first, then this machine's, then remote ones.
     const rank = (workspace) => (workspace === focused ? 0 : workspace.remote ? 2 : 1)
     usable.sort((a, b) => rank(a) - rank(b))
-    return { focused, all: usable }
+    return { focused, all: usable, problems }
   }
 
   /** Copies a remote workspace's files into its local copy (`scope` 'tex' or 'full'). */
   function syncRemote(workspace, scope, signal) {
-    return remote.sync({ hostId: workspace.remote.hostId, remotePath: workspace.remote.path, localPath: workspace.path, scope, signal })
+    return remote.sync({ host: workspace.remote.host, remotePath: workspace.remote.path, localPath: workspace.path, scope, signal })
   }
 
   const indexCache = new Map() // workspace path -> { at, files, dirs }
@@ -153,11 +157,10 @@ export default async function activate(orca) {
 
   /** Finds the file whose content is `text`, or the files it most resembles. */
   async function locate(text) {
-    const { focused, all } = await workspaces()
+    const { focused, all, problems } = await workspaces()
     const size = Buffer.byteLength(text)
     const exact = []
     const scored = []
-    const problems = []
     const indexes = new Map()
     const index = (workspace) => {
       if (!indexes.has(workspace)) {
@@ -328,11 +331,17 @@ export default async function activate(orca) {
   const pdfRel = (build) =>
     path.relative(build.workspace.path, build.root.replace(/\.[^.\\/]+$/, '.pdf')).split(path.sep).join('/')
 
+  /** Whether the build's folder is still listed in the settings; taking it out ends all contact. */
+  async function stillListed({ remote: { host, path: folder } }) {
+    return (await sshFolders()).folders.some((listed) => listed.host.id === host.id && listed.path === folder)
+  }
+
   /** Copies the build's workspace from its host, except the PDF this plugin uploads there. */
-  function syncBuild(build) {
+  async function syncBuild(build) {
     const workspace = build.workspace
+    if (!(await stillListed(workspace))) throw new Error('the folder is no longer in "SSH folders" in the settings')
     return remote.sync({
-      hostId: workspace.remote.hostId,
+      host: workspace.remote.host,
       remotePath: workspace.remote.path,
       localPath: workspace.path,
       scope: 'full',
@@ -356,7 +365,7 @@ export default async function activate(orca) {
    */
   async function uploadPdf(build) {
     if (!build.workspace?.remote || build.compiling) return
-    if (!(await setting('uploadPdf', true))) {
+    if (!(await setting('uploadPdf', false)) || !(await stillListed(build.workspace))) {
       if (build.upload) {
         build.upload = null
         changed(build)
@@ -364,7 +373,7 @@ export default async function activate(orca) {
       return
     }
     const workspace = build.workspace
-    const host = workspace.environment ?? (await remote.hostName(workspace.remote.hostId).catch(() => 'the host'))
+    const host = workspace.remote.host.name
     const rel = pdfRel(build)
     if (build.status !== 'ok' || !build.pdf) {
       // The host keeps the last PDF built without errors.
@@ -391,15 +400,15 @@ export default async function activate(orca) {
     build.upload = { state: 'syncing', host, file: rel, rev: pdf.rev }
     changed(build)
     try {
-      const hostId = workspace.remote.hostId
+      const sshHost = workspace.remote.host
       const remoteFile = path.posix.join(workspace.remote.path, rel)
       // Built from the same files as the PDF last put there, which is still there: nothing to send.
-      const last = pdf.inputs ? await remote.uploadRecord(hostId, remoteFile) : null
-      if (last?.inputs === pdf.inputs && (await remote.remoteSize({ hostId, remoteFile, signal: build.abort.signal })) === last.size) {
+      const last = pdf.inputs ? await remote.uploadRecord(sshHost, remoteFile) : null
+      if (last?.inputs === pdf.inputs && (await remote.remoteSize({ host: sshHost, remoteFile, signal: build.abort.signal })) === last.size) {
         build.upload = { state: 'synced', host, file: rel, rev: pdf.rev, at: last.at, unchanged: true }
       } else {
-        await remote.upload({ hostId, remoteFile, bytes: pdf.bytes, signal: build.abort.signal })
-        if (pdf.inputs) await remote.rememberUpload(hostId, remoteFile, { inputs: pdf.inputs, size: pdf.bytes.length })
+        await remote.upload({ host: sshHost, remoteFile, bytes: pdf.bytes, signal: build.abort.signal })
+        if (pdf.inputs) await remote.rememberUpload(sshHost, remoteFile, { inputs: pdf.inputs, size: pdf.bytes.length })
         build.upload = { state: 'synced', host, file: rel, rev: pdf.rev, at: Date.now() }
         orca.log(`uploaded ${rel} to ${host}`)
       }
@@ -770,8 +779,8 @@ export default async function activate(orca) {
     const workspace = build.workspace ?? (await workspaceFor(target))
     const rel = workspace ? path.relative(workspace.path, target) : null
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return { opened: false, reason: 'outside', rel: path.basename(target) }
-    // A workspace of an Orca server on another host is not one `editor.open` can name.
-    if (!orca.host.has('editor.open') || workspace.environment) return { opened: false, reason: 'unsupported', rel }
+    // An SSH folder that is not a workspace of Orca is not one `editor.open` can name.
+    if (!orca.host.has('editor.open') || workspace.openable === false) return { opened: false, reason: 'unsupported', rel }
     try {
       await orca.host.call('editor.open', { workspaceId: workspace.id, path: rel.split(path.sep).join('/') })
       return { opened: true, rel }

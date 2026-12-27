@@ -296,8 +296,8 @@ function showChoices(candidates, problems = []) {
   els.empty.querySelector('.title').textContent = candidates.length ? 'Which file is this?' : 'File not found'
   els.empty.querySelector('.muted').textContent = candidates.length
     ? 'Orca does not tell plugin editors where a file lives, and this text matches more than one file (or has unsaved edits). Pick it:'
-    : 'No .tex file in your workspaces matches this text. Save the file and reopen this view, or say where it is.' +
-      (problems.length ? ` Some workspaces could not be read: ${problems.join('; ')}` : '')
+    : 'No .tex file in your workspaces matches this text. Save the file and reopen this view, or say where it is.'
+  if (problems.length) els.empty.querySelector('.muted').textContent += ` Not searched: ${problems.join('; ')}.`
   els.empty.querySelector('.choices')?.remove()
   const list = document.createElement('div')
   list.className = 'choices'

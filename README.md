@@ -80,41 +80,49 @@ Orca gives plugin editors the text of a document but never its path. To compile,
 needs the folder, so it compares the text with the `.tex` files of your workspaces and
 takes the matching file (or, for a buffer with unsaved edits, the clearly most similar one). When
 it cannot tell, it lists the candidates and asks. If the file is not among them, paste its full
-path; it may be outside your workspaces, or a path on an SSH host whose workspace is open in Orca.
+path; it may be outside your workspaces, or in one of your **SSH folders** (below).
 
-### Workspaces on SSH hosts
+### Documents on SSH hosts (off by default)
 
-The build always runs on this machine, with its TeX. For a workspace on an SSH host, the plugin
-copies the files a build can read (`.tex`, `.bib`, styles, figures, data files for plots, up to
-50 MB each, skipping hidden folders and `node_modules`) into `~/.cache/orca-latex-preview/remote/`,
-compiles that copy, and copies again every few seconds while a view of the document is on
-screen, so a file saved on the host rebuilds the PDF (and one deleted there is deleted from the
-copy). Unsaved edits come from the editor as usual, and Orca saves them to the host as it does any
-file. A copy no view has used for two weeks is deleted.
+The plugin works on this machine's workspaces and connects nowhere by itself. To preview
+documents that live on an SSH host, list their folders under **SSH folders** in the plugin's
+settings, one per line:
 
-The PDF goes back to the host: after a build without errors from saved files, the plugin writes
-it next to the main `.tex` file there (`notebook.pdf` beside `notebook.tex`), replacing the one
-there, so the host's PDF always matches the host's sources. A PDF built from the same files as the
-one already there (going by what TeX read, from its `.fls` record) is not sent again, so opening
-the view or restarting Orca leaves an unchanged PDF, and its git status, alone. The status line says **Syncing to
-server…**, then **Synced to server**, or **Syncs to server on save** while there are unsaved
-edits; after a build with errors it says **Not synced (errors)** and the host keeps the last good
-PDF; a failed upload shows as **Not synced**, with the reason on hover. That PDF is the only
-file the plugin writes on the host. Turn off **Copy the PDF to the SSH host** to keep the PDF on
-this machine only.
+```
+myserver:/home/me/paper
+me@build.example:/srv/thesis
+ssh://me@build.example:2222/srv/thesis
+```
 
-It connects with your own OpenSSH client (`ssh`, and `rsync` when both machines have it, else
-`tar`), using the host settings Orca saved: a host imported from `~/.ssh/config` is reached by
-its alias. The connection must work without a prompt, through a key without a passphrase or a
-running ssh-agent. If Orca asks for a password for a host, but another host saved in Orca reaches
-the same account (same address, port and user) with a key, the plugin logs in with that one.
-The first copy of a large project takes a few seconds.
+`myserver` is what you would type after `ssh`: a `Host` from `~/.ssh/config` or an address. The
+plugin runs your own OpenSSH client (`ssh`, and `rsync` when both machines have it, else `tar`),
+and the login must work without a prompt: check with `ssh -o BatchMode=yes myserver exit`. Keys,
+jump hosts and agents belong in `~/.ssh/config`; when a key is only in an agent, name the agent's
+socket there with `IdentityAgent`, since Orca may start plugins without `SSH_AUTH_SOCK`. The plugin
+does not read the SSH hosts saved in Orca.
 
-When Orca runs its own server on the SSH host (an environment, such as one Orca sets up when you
-add the host), that server keeps the workspaces, and plugins are not given them. The plugin then
-asks the `orca` CLI (`orca-ide` on Linux) for each environment's workspaces and copies them the
-same way. A click on an issue or outline entry in another file of such a workspace cannot open
-that file; it still works within the open file.
+For the folders you list, and no others:
+
+- The build runs on this machine, with its TeX. When an open document is not settled by a
+  file in the workspace you are in, the plugin copies the folders' `.tex` files into
+  `~/.cache/orca-latex-preview/remote/` to look for it there.
+- For a document found there it copies the files a build can read (`.tex`, `.bib`, styles, figures,
+  data files for plots, up to 50 MB each, skipping hidden folders and `node_modules`), and copies
+  again every 4 seconds while a view of the document is on screen, so a file saved on the host
+  rebuilds the PDF (and one deleted there is deleted from the copy).
+- Unsaved edits come from the editor as usual, and Orca saves them to the host as it does any file.
+- Taking a folder out of the setting stops the copying. A copy no view has used for two weeks is
+  deleted.
+- A click on an issue or outline entry in another file opens that file only when the folder is
+  itself a workspace in Orca.
+
+The plugin writes nothing on the host unless you also turn on **Copy the PDF to the SSH host**.
+Then, after a build without errors from saved files, it writes the PDF next to the main `.tex` file
+there (`notebook.pdf` beside `notebook.tex`), **replacing the one there**. A PDF built from the same
+files as the one already there (going by what TeX read, from its `.fls` record) is not sent again.
+The status line says **Syncing to server…**, then **Synced to server**, or **Syncs to server on
+save** while there are unsaved edits; after a build with errors it says **Not synced (errors)** and
+the host keeps the last good PDF; a failed upload shows as **Not synced**, with the reason on hover.
 
 ## Requirements
 
@@ -169,7 +177,8 @@ the system's TeX; the view says so and suggests TinyTeX in your home folder.
 | Output folder | empty | Relative to the main file; empty uses Orca's cache |
 | Precompile the preamble | on | pdfLaTeX with mylatexformat; otherwise ignored |
 | Allow shell escape | off | Needed by minted; lets the document run commands |
-| Copy the PDF to the SSH host | on | For documents on an SSH host; writes the PDF beside the main file there |
+| SSH folders | empty | Folders on SSH hosts to read, one `host:/full/path` per line; empty means the plugin never connects anywhere |
+| Copy the PDF to the SSH host | off | For documents in an SSH folder; writes the PDF beside the main file there |
 | Run the project's latexmkrc | off | Lets latexmk run a `latexmkrc` in the document's folder (Perl); your own `~/.latexmkrc` is always read |
 | Extra TeX bin folder | empty | Searched before PATH |
 
@@ -188,10 +197,8 @@ the system's TeX; the view says so and suggests TinyTeX in your home folder.
   cannot be told a line.
 - Opening other files needs the "Open your workspaces and their files" permission, which Orca
   asks for when installing or updating.
-- Workspaces on paired Orca runtimes are not supported. SSH workspaces are, through a local copy
-  (see above), which needs `ssh` on this machine and a login that does not prompt. Orca does not
-  give plugins a host's connection settings, so the plugin reads the SSH hosts saved in Orca's
-  profile; a future Orca that stores them differently would break this until the plugin follows.
+- Workspaces on paired Orca runtimes are not supported. Folders on SSH hosts are, through a local
+  copy, once you list them in the settings (see above).
 
 ## Development
 
@@ -210,7 +217,7 @@ Linux, macOS and Windows, and builds the test project with TeX Live on Ubuntu.
   `compile.mjs` the build steps; `synctex.mjs` source and PDF positions; `project.mjs` outline,
   labels, bibliography, commands and word count; `logparse.mjs` log parsing; `preamble.mjs`
   precompiled preambles; `requirements.mjs` what to install; `discover.mjs` document, root and
-  engine detection; `tools.mjs` executable lookup; `chosen.mjs` paths typed by hand; `remote.mjs` copies of SSH workspaces.
+  engine detection; `tools.mjs` executable lookup; `chosen.mjs` paths typed by hand; `remote.mjs` copies of the SSH folders in the settings.
 - `editor/`: the two views. `split.html` and `pdf.html` share `app.js` (document sync and the
   worker session), `transfer.js` (Orca's rate limit),
   `viewer.js` (pdf.js viewer with text selection and find), `source-editor.js` (CodeMirror),

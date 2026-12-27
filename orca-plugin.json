@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "latex-preview",
   "name": "LaTeX Preview",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "description": "Adds PDF and Editor | PDF views to .tex files: the compiled document, or the source and the PDF side by side, rebuilt as you type, with source and PDF jumps, autocomplete and an outline.",
   "author": {
     "name": "shakedm100",
@@ -108,11 +108,21 @@
         "maxLength": 200
       },
       {
+        "key": "sshFolders",
+        "title": "SSH folders",
+        "description": "For documents on an SSH host. One folder per line, as host:/full/path (host as you would type it after ssh; user@host:/path and ssh://user@host:port/path work too). The plugin connects to these hosts with your own ssh, copies the folder's TeX files here to build them, and checks for changes every few seconds while a preview is open. Empty: the plugin never connects anywhere.",
+        "type": "string",
+        "multiline": true,
+        "default": "",
+        "placeholder": "myserver:/home/me/paper",
+        "maxLength": 4000
+      },
+      {
         "key": "uploadPdf",
         "title": "Copy the PDF to the SSH host",
-        "description": "For a document on an SSH host: after a build without errors from saved files, write the PDF next to the main .tex file on the host, replacing the one there. The status line shows when it syncs.",
+        "description": "For a document in one of the SSH folders: after a build without errors from saved files, write the PDF next to the main .tex file on the host, replacing the one there. The status line shows when it syncs. Off: the plugin writes nothing on the host.",
         "type": "boolean",
-        "default": true
+        "default": false
       },
       {
         "key": "shellEscape",
