@@ -103,9 +103,11 @@ export function createSynctex({ synctexPath, rootDir, overlayDir }) {
       line.records.push(record)
       line.x0 = Math.min(line.x0, record.x)
       line.x1 = Math.max(line.x1, record.x + (record.w || 0))
-      if (record.kind === '(' || record.kind === 'h') {
-        line.h = Math.max(line.h, record.h)
-        line.d = Math.max(line.d, record.d)
+      // A framed paragraph can share the baseline of its last text row.
+      // Use the innermost non-empty box, ignoring zero-height spacing nodes.
+      if ((record.kind === '(' || record.kind === 'h') && record.h > 0 && (!line.h || record.h < line.h)) {
+        line.h = record.h
+        line.d = record.d
       }
     }
     for (const line of lines) {
@@ -115,13 +117,56 @@ export function createSynctex({ synctexPath, rootDir, overlayDir }) {
     return lines
   }
 
+  function tagsFor(data, file) {
+    return new Set([...data.files].filter(([, input]) => samePath(input, file)).map(([tag]) => tag))
+  }
+
+  // A scroll has no horizontal click position. Choose the source that covers
+  // the most distinct positions on this baseline. A frame can add dozens of
+  // glue nodes at the same x, all pointing to the end of the environment.
+  function rowSource(row) {
+    if (!row.records.some((r) => r.kind === '(' && r.h > 0 && r.w > 0)) return null
+    const runs = new Map()
+    for (const record of row.records) {
+      if (record.kind === '(' || record.kind === 'h' || !record.line) continue
+      const key = record.tag + ':' + record.line
+      if (!runs.has(key)) runs.set(key, { record, positions: new Set() })
+      runs.get(key).positions.add(record.x)
+    }
+    let best = null
+    for (const run of runs.values()) {
+      if (!best || run.positions.size > best.positions.size) best = run
+    }
+    return best?.record
+  }
+
   return {
+    /** [page, vertical center in PDF points, line]. Zero marks content from another file. */
+    async scrollMap(file) {
+      const data = await load()
+      if (!data) return []
+      const tags = tagsFor(data, file)
+      if (!tags.size) return []
+      const rows = []
+      for (const [page, records] of data.pages) {
+        const centers = []
+        for (const row of visualLines(records)) {
+          const hit = rowSource(row)
+          if (!hit) continue
+          const center = row.y + (row.d - row.h) / 2
+          centers.push([page, Math.round(center * 10) / 10, tags.has(hit.tag) ? hit.line : 0])
+        }
+        centers.sort((a, b) => a[1] - b[1])
+        rows.push(...centers)
+      }
+      return rows
+    },
+
     /** Where `line` of `file` landed: the page and a strip per visual line it made there. */
     async forward(file, line) {
       const data = await load()
       if (!data) return null
-      const target = path.normalize(file)
-      const tags = new Set([...data.files].filter(([, input]) => samePath(input, target)).map(([tag]) => tag))
+      const tags = tagsFor(data, file)
       if (tags.size === 0) return null
       // The nearest line at or after the cursor that produced output, else the nearest before.
       let best = null

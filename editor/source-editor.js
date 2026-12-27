@@ -129,6 +129,7 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
   const themeSlot = new Compartment()
   const readOnlySlot = new Compartment()
   let applyingOutside = false
+  let composing = false
   const tools = latexTools(getProject)
 
   const view = new EditorView({
@@ -144,6 +145,15 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
         EditorState.languageData.of(() => [{ autocomplete: latexCompletions(getProject) }]),
         flashField,
         tools.extensions,
+        // Native composition can start before CodeMirror receives a text edit.
+        EditorView.domEventObservers({
+          compositionstart() {
+            composing = true
+          },
+          compositionend() {
+            composing = false
+          }
+        }),
         EditorView.domEventHandlers({
           dblclick(event, view) {
             const pos = view.posAtCoords({ x: event.clientX, y: event.clientY })
@@ -165,7 +175,35 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
     view.dispatch({ effects: themeSlot.reconfigure([chrome(isDark()), highlight(isDark())]) })
   })
 
+  let followFrame = 0
+
+  // Move only the viewport. The selection, focus and any in-progress input
+  // belong to the user, even when the caret scrolls out of sight.
+  function follow({ before, after = before, progress = 0 }) {
+    const { doc } = view.state
+    if (composing || view.compositionStarted || Math.max(before.line, after.line) > doc.lines) return
+    const position = ({ line, fraction }) => {
+      const block = view.lineBlockAt(doc.line(line).from)
+      return block.top + fraction * block.height
+    }
+    const targetTop = () => {
+      const start = position(before)
+      const y = after === before ? start : start + (position(after) - start) * progress
+      return view.documentPadding.top + y - view.scrollDOM.clientHeight / 2
+    }
+    cancelAnimationFrame(followFrame)
+    view.scrollDOM.scrollTop = targetTop()
+    // A jump into unrendered text uses estimated wrap heights. Wait until
+    // CodeMirror has measured the new viewport and adjusted its scroll anchor.
+    view.requestMeasure()
+    followFrame = requestAnimationFrame(() => {
+      if (doc === view.state.doc && !composing && !view.compositionStarted) view.scrollDOM.scrollTop = targetTop()
+    })
+  }
+
   return {
+    follow,
+    cancelFollow: () => cancelAnimationFrame(followFrame),
     focus: () => view.focus(),
     hasFocus: () => view.hasFocus,
     /** Takes text that changed outside this editor, replacing only what differs so the cursor stays. */
@@ -195,18 +233,42 @@ export function createSourceEditor(parent, { text, readOnly, onChange, getProjec
       view.dispatch({ selection: { anchor: target.from }, effects: EditorView.scrollIntoView(target.from, { y: 'center' }) })
       view.focus()
     },
-    /** The selection and the first line on screen, to restore when the view reopens. */
+    // A wrapped paragraph can be taller than the pane. Keep the visible caret
+    // at the same height when returning to this tab.
     getPlace() {
       const { anchor, head } = view.state.selection.main
-      return { anchor, head, top: view.lineBlockAtHeight(view.scrollDOM.scrollTop).from }
+      const pane = view.scrollDOM.getBoundingClientRect()
+      const caret = view.coordsAtPos(head)
+      const visible = caret && caret.top >= pane.top && caret.bottom <= pane.bottom && caret.bottom > caret.top
+      const caretY = visible ? caret.top - pane.top : null
+      const place = { anchor, head, top: view.lineBlockAtHeight(view.scrollDOM.scrollTop).from, caretY }
+      // Following the PDF often leaves the caret offscreen. Remember the
+      // exact part of the wrapped paragraph at the center in that case.
+      if (!visible) {
+        const y = view.scrollDOM.scrollTop + view.scrollDOM.clientHeight / 2 - view.documentPadding.top
+        const block = view.lineBlockAtHeight(y)
+        if (block.height && y >= block.top && y <= block.bottom) {
+          place.center = { line: view.state.doc.lineAt(block.from).number, fraction: (y - block.top) / block.height }
+        }
+      }
+      return place
     },
     setPlace(place) {
       const length = view.state.doc.length
       const clamp = (n) => Math.min(Math.max(0, Number(n) || 0), length)
-      view.dispatch({
-        selection: { anchor: clamp(place.anchor), head: clamp(place.head) },
-        effects: EditorView.scrollIntoView(clamp(place.top), { y: 'start' })
-      })
+      const head = clamp(place.head)
+      const selection = { anchor: clamp(place.anchor), head }
+      const center = place.center
+      if (Number.isInteger(center?.line) && center.line > 0 && center.line <= view.state.doc.lines && Number.isFinite(center.fraction)) {
+        view.dispatch({ selection })
+        follow({ before: center })
+        return
+      }
+      const lastRow = Math.max(0, view.scrollDOM.clientHeight - view.defaultLineHeight)
+      const scroll = Number.isFinite(place.caretY)
+        ? EditorView.scrollIntoView(head, { y: 'start', yMargin: Math.min(place.caretY, lastRow) })
+        : EditorView.scrollIntoView(clamp(place.top), { y: 'start' })
+      view.dispatch({ selection, effects: scroll })
     },
     /** The 1-based line and column of the cursor. */
     cursor() {

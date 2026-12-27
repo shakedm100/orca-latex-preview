@@ -39,9 +39,15 @@ Both compile with the TeX installation on your machine.
   between them) when you switch tabs and come back. Zoom with the buttons, Ctrl+scroll, Ctrl+= and
   Ctrl+-; Ctrl+0 fits the page width. Internal links (table of contents, `\ref`, citations)
   jump within the PDF. Ctrl+Enter recompiles. The save button exports the PDF.
+- When you return to a local file, the viewer can show the last visible pages while PDF.js
+  starts. It keeps up to six viewport images and three PDFs of up to 12 MiB each in the
+  plugin's IndexedDB cache and checks the PDF contents before reusing a cached view.
 
 ## Navigation and writing aids
 
+- **Follow PDF scrolling (SyncTeX).** In Editor | PDF, scroll the PDF to bring the matching
+  passage in the open source file to the center of the editor. The cursor and selection stay
+  in place. You can scroll the source independently.
 - **Source and PDF jumps (SyncTeX).** In Editor | PDF, double-click a word in the source to show
   its line in the PDF, marked for a moment (Ctrl+Alt+J does the same for the cursor's line).
   Double-click the PDF to put the cursor on the line that produced it. When that line is in
