@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { extractTar, isSelected, parseSshFolders, pruneStaleCopies, uploadCommand, rsyncFilters, sshArgs, tarCommand } from '../worker/remote.mjs'
+import { extractTar, isSelected, listCommand, outdated, parseListing, parseSshFolders, pruneStaleCopies, uploadCommand, rsyncFilters, sshArgs, tarCommand } from '../worker/remote.mjs'
 
 test('reads the SSH folders of the settings, one per line', () => {
   const { folders, problems } = parseSshFolders(
@@ -73,7 +73,8 @@ test('copies sources and figures, never hidden or dependency folders', () => {
   assert.equal(tex.at(-1), '--exclude=*')
   const full = rsyncFilters('full')
   for (const rule of ['--include=*.bib', '--include=*.png', '--include=*.pdf', '--include=latexmkrc']) assert.ok(full.includes(rule), rule)
-  assert.match(tarCommand("/home/o'neil/paper", 'tex'), /^cd '\/home\/o'\\''neil\/paper' && find \./)
+  assert.match(tarCommand("/home/o'neil/paper"), /^cd '\/home\/o'\\''neil\/paper' && tar /)
+  assert.match(listCommand("/home/o'neil/paper", 'tex'), /^cd '\/home\/o'\\''neil\/paper' && find \./)
 })
 
 test('prunes only files a copy would have brought', () => {
@@ -117,4 +118,29 @@ test('never downloads the PDF the plugin uploads', () => {
   const rules = rsyncFilters('full', ['docs/notebook/notebook.pdf'])
   assert.equal(rules[0], '--exclude=/docs/notebook/notebook.pdf')
   assert.ok(rules.indexOf('--exclude=/docs/notebook/notebook.pdf') < rules.indexOf('--include=*.pdf'))
+})
+
+test('without rsync, only files with another date or size are copied again', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'olp-list-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await mkdir(path.join(dir, 'my docs'))
+  for (const name of ['same.tex', 'my docs/older.tex', 'longer.tex']) {
+    await writeFile(path.join(dir, name), 'four')
+    await utimes(path.join(dir, name), 1700000000.4, 1700000000.4)
+  }
+  const files = parseListing('1700000000 4 ./same.tex\n1700000001 4 ./my docs/older.tex\n1700000000 5 ./longer.tex\n1700000000 4 ./new.tex\nnoise\n')
+  assert.equal(files.size, 4)
+  assert.deepEqual(await outdated(dir, files), ['./my docs/older.tex', './longer.tex', './new.tex'])
+})
+
+test('the host lists its files with date and size', { skip: process.platform === 'win32' && 'needs a POSIX shell' }, async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "olp-o'neil "))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await mkdir(path.join(dir, '.git'))
+  for (const name of ['a b.tex', 'plot.png', '.git/x.tex']) await writeFile(path.join(dir, name), 'four')
+  await utimes(path.join(dir, 'a b.tex'), 1700000000, 1700000000)
+  const { status, stdout } = spawnSync('sh', ['-c', listCommand(dir, 'tex', [])], { encoding: 'utf8' })
+  assert.equal(status, 0)
+  assert.deepEqual([...parseListing(stdout)], [['./a b.tex', { mtime: 1700000000, size: 4 }]])
+  assert.deepEqual(await outdated(dir, parseListing(stdout)), [])
 })

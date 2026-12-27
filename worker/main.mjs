@@ -241,7 +241,7 @@ export default async function activate(orca) {
       engine: build.engine,
       status: build.status,
       rev: build.pdf ? build.pdf.rev : 0,
-      pdfDigest: build.pdf?.digest,
+      pdfDigest: build.pdf?.digest ?? null, // Orca refuses an answer with an undefined value
       pdfSize: build.pdf ? build.pdf.bytes.length : 0,
       chunks: build.pdf ? Math.ceil(build.pdf.bytes.length / CHUNK_BYTES) : 0,
       outDir: build.outDir,

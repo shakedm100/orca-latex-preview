@@ -120,8 +120,42 @@ export function uploadCommand(remoteFile) {
   return `cd ${shellQuote(dir)} && cat > ${shellQuote(temp)} && mv -f ${shellQuote(temp)} ${shellQuote(name)}`
 }
 
-/** That selection, tarred to stdout. */
-export const tarCommand = (remotePath, scope, exclude) => `${findCommand(remotePath, scope, exclude)} | tar -cf - -T -`
+/**
+ * That selection as lines of `<modified, in seconds> <size> ./<path>`. GNU and BusyBox stat take
+ * the format with -c, the BSD one (macOS) with -f.
+ */
+export function listCommand(remotePath, scope, exclude) {
+  const stat = 'if stat -c %Y . >/dev/null 2>&1; then stat -c "%Y %s %n" "$@"; else stat -f "%m %z %N" "$@"; fi 2>/dev/null; true'
+  return findCommand(remotePath, scope, exclude).replace(/-print$/, () => `-exec sh -c ${shellQuote(stat)} sh {} +`)
+}
+
+/** Tars to stdout the files of `remotePath` whose paths come on stdin. */
+export const tarCommand = (remotePath) => `cd ${shellQuote(remotePath)} && tar -cf - -T -`
+
+/** The files a `listCommand` printed: path (`./a/b.tex`) -> { mtime, size }. */
+export function parseListing(text) {
+  const files = new Map()
+  for (const line of text.split('\n')) {
+    const match = /^(\d+) (\d+) (\.\/.+)$/.exec(line)
+    if (match) files.set(match[3], { mtime: Number(match[1]), size: Number(match[2]) })
+  }
+  return files
+}
+
+/** The listed files that `localPath` lacks or has with another date or size, as rsync compares. */
+export async function outdated(localPath, files) {
+  const paths = [...files.keys()]
+  const stale = []
+  for (let i = 0; i < paths.length; i += 64) {
+    const part = paths.slice(i, i + 64)
+    const infos = await Promise.all(part.map((rel) => stat(path.join(localPath, rel)).catch(() => null)))
+    part.forEach((rel, k) => {
+      const { mtime, size } = files.get(rel)
+      if (!infos[k] || infos[k].size !== size || Math.floor(infos[k].mtimeMs / 1000) !== mtime) stale.push(rel)
+    })
+  }
+  return stale
+}
 
 /** Whether a copy of `scope` takes the file at `rel` (relative to the workspace). */
 export function isSelected(rel, scope) {
@@ -155,7 +189,7 @@ async function pruneLocal(localPath, keep, scope) {
 /** rsync's -e takes one string; quotes keep a path with spaces in one argument. */
 const rshString = (args) => ['ssh', ...args].map((arg) => (/[\s"']/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg)).join(' ')
 
-function run(command, args, { signal, input, timeoutMs = 120_000 } = {}) {
+function run(command, args, { signal, input, timeoutMs = 120_000, maxOutput = 1_000_000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { signal, windowsHide: true, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
     if (input) {
@@ -164,8 +198,9 @@ function run(command, args, { signal, input, timeoutMs = 120_000 } = {}) {
     }
     let stdout = ''
     let stderr = ''
+    child.stdout.setEncoding('utf8') // a character may be split between two chunks
     child.stdout.on('data', (chunk) => {
-      if (stdout.length < 1_000_000) stdout += chunk
+      if (stdout.length < maxOutput) stdout += chunk
     })
     child.stderr.on('data', (chunk) => {
       if (stderr.length < 20_000) stderr += chunk
@@ -189,10 +224,12 @@ function run(command, args, { signal, input, timeoutMs = 120_000 } = {}) {
 export const extractTar = (localPath, options = {}) =>
   spawn('tar', ['-xf', '-'], { ...options, cwd: localPath, windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] })
 
-/** `ssh ... remote command | tar -x` into `localPath`. */
-function tarCopy({ ssh, remotePath, localPath, scope, signal, exclude }) {
+/** `ssh ... remote command | tar -x` into `localPath`, for the files at `paths`. */
+function tarCopy({ ssh, remotePath, localPath, paths, signal }) {
   return new Promise((resolve, reject) => {
-    const source = spawn('ssh', [...ssh, tarCommand(remotePath, scope, exclude)], { signal, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const source = spawn('ssh', [...ssh, tarCommand(remotePath)], { signal, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    source.stdin.on('error', () => {}) // ssh gone early: its exit code says why
+    source.stdin.end(`${paths.join('\n')}\n`)
     const sink = extractTar(localPath, { signal })
     let stderr = ''
     const keep = (chunk) => {
@@ -304,12 +341,22 @@ export function createRemoteMirror({ cacheRoot, log = () => {} }) {
       }
       log(`rsync unavailable for ${name}; copying with tar`)
     }
-    const result = await tarCopy({ ssh, remotePath, localPath, scope, signal, exclude })
-    if (result.code !== 0) throw new Error(`Could not copy from ${name}: ${trimError(result.stderr) || `exit code ${result.code}`}`)
-    // tar only adds files: list the host's and drop the local ones it no longer has.
-    const listing = await run('ssh', [...ssh, findCommand(remotePath, scope, exclude)], { signal })
+    // Only what changed: tar rewrites every file it is given, and a rewritten file starts a build.
+    const maxOutput = 50_000_000
+    const listing = await run('ssh', [...ssh, listCommand(remotePath, scope, exclude)], { signal, maxOutput })
+    // find also fails when it may not enter some folder; what it did list is still good.
+    if (listing.code !== 0 && (listing.code === 255 || !listing.stdout)) {
+      throw new Error(`Could not copy from ${name}: ${trimError(listing.stderr) || `exit code ${listing.code}`}`)
+    }
+    const files = parseListing(listing.stdout)
+    const paths = await outdated(localPath, files)
+    if (paths.length > 0) {
+      const result = await tarCopy({ ssh, remotePath, localPath, paths, signal })
+      if (result.code !== 0) throw new Error(`Could not copy from ${name}: ${trimError(result.stderr) || `exit code ${result.code}`}`)
+    }
+    // tar only adds files: drop the local ones the host no longer has, if the list is complete.
     // Excluded files are kept, as rsync keeps them.
-    if (listing.code === 0) await pruneLocal(localPath, [...listing.stdout.split('\n').filter(Boolean), ...exclude.map((rel) => `./${rel}`)], scope)
+    if (listing.code === 0 && listing.stdout.length < maxOutput) await pruneLocal(localPath, [...files.keys(), ...exclude.map((rel) => `./${rel}`)], scope)
   }
 
   /** Brings `localPath` up to date with the remote folder; concurrent calls share one copy. */
