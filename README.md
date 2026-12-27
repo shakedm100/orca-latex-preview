@@ -79,7 +79,8 @@ Both compile with the TeX installation on your machine.
 Orca gives plugin editors the text of a document but never its path. To compile, the plugin
 needs the folder, so it compares the text with the `.tex` files of your workspaces and
 takes the matching file (or, for a buffer with unsaved edits, the clearly most similar one). When
-it cannot tell, it lists the candidates and asks.
+it cannot tell, it lists the candidates and asks. If the file is not among them, paste its full
+path; it may be outside your workspaces, or a path on an SSH host whose workspace is open in Orca.
 
 ### Workspaces on SSH hosts
 
@@ -178,6 +179,8 @@ the system's TeX; the view says so and suggests TinyTeX in your home folder.
   Orca's editor features (its keybindings, multi-cursor settings, agent annotations) are not
   there. Edits go into Orca's buffer, so dirty state, Ctrl+S, the tab and the other views stay
   in sync.
+- Orca limits how fast a plugin view can receive data, so a PDF over about 50 MB takes some
+  seconds to appear after each build (about 10 s for 96 MB); the status line shows the progress.
 - Orca opens another project file in its default editor; the jump to the line happens in that
   file's Editor | PDF view (open now, or switched to within a minute). Orca's own text editor
   cannot be told a line.
@@ -205,9 +208,10 @@ Linux, macOS and Windows, and builds the test project with TeX Live on Ubuntu.
   `compile.mjs` the build steps; `synctex.mjs` source and PDF positions; `project.mjs` outline,
   labels, bibliography, commands and word count; `logparse.mjs` log parsing; `preamble.mjs`
   precompiled preambles; `requirements.mjs` what to install; `discover.mjs` document, root and
-  engine detection; `tools.mjs` executable lookup; `remote.mjs` copies of SSH workspaces.
+  engine detection; `tools.mjs` executable lookup; `chosen.mjs` paths typed by hand; `remote.mjs` copies of SSH workspaces.
 - `editor/`: the two views. `split.html` and `pdf.html` share `app.js` (document sync and the
-  worker session), `viewer.js` (pdf.js viewer with text selection and find), `source-editor.js` (CodeMirror),
+  worker session), `transfer.js` (Orca's rate limit),
+  `viewer.js` (pdf.js viewer with text selection and find), `source-editor.js` (CodeMirror),
   `latex-tools.js` (hovers, undefined keys, `\end` on Enter, folding) and `completions.js`.
 - Vendored: pdf.js 4.10.38 (Apache-2.0) in `editor/vendor/pdfjs`, and a CodeMirror 6 bundle
   (MIT) with the stex mode in `editor/vendor/codemirror.mjs`. pdf.js ships without its

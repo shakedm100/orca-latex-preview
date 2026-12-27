@@ -2,6 +2,7 @@ window.__pluginStarted = true
 // The PDF and Editor | PDF views of a .tex file. Orca owns the buffer; this frame reads it with
 // orca.document.session(), edits it in the split view, and sends its text to the plugin worker,
 // which compiles it (unsaved edits included) and returns the PDF.
+import { createPacer, withRateLimitRetry } from './transfer.js'
 import { createViewer } from './viewer.js'
 
 const MODE = document.body.dataset.mode // 'pdf' | 'split'
@@ -33,10 +34,14 @@ const els = {
   findClose: $('findClose')
 }
 
-const request = (name, input = {}, timeoutMs = 30000) =>
-  orca.plugin?.request
-    ? orca.plugin.request(name, input, { timeoutMs })
-    : orca.host.call('plugin.request', { name, input, timeoutMs }).then((answer) => answer.output)
+const request = (name, input = {}, timeoutMs = 30000, cancelled = () => app.closed) =>
+  withRateLimitRetry(
+    () =>
+      orca.plugin?.request
+        ? orca.plugin.request(name, input, { timeoutMs })
+        : orca.host.call('plugin.request', { name, input, timeoutMs }).then((answer) => answer.output),
+    { cancelled }
+  )
 
 // Orca refuses a request from an editor over 64 KiB, so longer text goes ahead in parts and
 // the request carries the upload's id instead.
@@ -97,6 +102,8 @@ const app = {
   since: 0,
   shownRev: 0,
   loadingRev: 0,
+  transfer: '', // progress of a large PDF on its way from the worker
+  choice: null, // the file picked or typed when the plugin could not tell
   bytes: null,
   issuesOpen: false,
   userToggledIssues: false,
@@ -126,10 +133,23 @@ function showBanner(message) {
   els.viewer.prepend(banner)
 }
 
+let statusText = ''
 function setStatus(kind, text, title = '') {
+  statusText = text
   els.status.className = `status ${kind}`
-  els.status.textContent = text
   els.status.title = title
+  renderStatusText()
+}
+
+function renderStatusText() {
+  els.status.textContent = app.transfer ? `${statusText} · ${app.transfer}` : statusText
+}
+
+/** Shown for a PDF large enough to take a while; '' when it is done. */
+function setTransfer(text) {
+  app.transfer = text
+  renderStatusText()
+  if (text) setEmpty(text)
 }
 
 const formatMs = (ms) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`)
@@ -207,15 +227,25 @@ function pruneStoredPlaces() {
   }
 }
 
-async function attach(choice) {
+async function attach(choice = app.choice) {
   if (app.attaching) return app.attaching
   app.attaching = (async () => {
     setStatus('compiling', 'Finding this file in your workspaces…')
-    const input = await withText({ ...choice }, app.doc.value)
-    const answer = await request('latex.attach', input, 120000)
+    const ask = async (which) => request('latex.attach', await withText({ ...which }, app.doc.value), 120000)
+    const answer = await ask(choice).catch((error) => {
+      // The file chosen earlier is gone (moved or renamed): look for the text again.
+      if (!choice || choice !== app.choice || error.code !== 'invalid_params') throw error
+      rememberChoice(null)
+      return ask(null)
+    })
     if (!answer.sessionId) {
       showChoices(answer.candidates, answer.problems)
       return false
+    }
+    if (choice && choice !== app.choice) rememberChoice(choice)
+    if (els.empty.querySelector('.choices')) {
+      if (viewer.hasDocument) els.empty.hidden = true
+      else setEmpty('Compiling…')
     }
     app.sessionId = answer.sessionId
     const firstAttach = !app.file
@@ -230,6 +260,13 @@ async function attach(choice) {
   try {
     return await app.attaching
   } catch (error) {
+    const problem = els.empty.querySelector('.choices .problem')
+    if (problem) {
+      // Still asking which file it is: say what was wrong with the answer, next to it.
+      setStatus('', 'Which file is this?')
+      problem.textContent = error.message
+      return false
+    }
     setStatus('failed', 'Could not start the preview')
     showBanner(error.message)
     return false
@@ -238,27 +275,70 @@ async function attach(choice) {
   }
 }
 
+/** Kept with the tab (where Orca can), so coming back to it does not ask again. */
+function rememberChoice(choice) {
+  app.choice = choice
+  try {
+    orca.document.setViewState?.(choice && { choice })
+  } catch {
+    // Only a convenience: the view asks again.
+  }
+}
+
+function recallChoice() {
+  const choice = orca.document.getViewState?.()?.choice
+  if (typeof choice?.path === 'string') app.choice = choice
+}
+
 function showChoices(candidates, problems = []) {
   setStatus('', 'Which file is this?')
   els.empty.hidden = false
   els.empty.querySelector('.title').textContent = candidates.length ? 'Which file is this?' : 'File not found'
   els.empty.querySelector('.muted').textContent = candidates.length
     ? 'Orca does not tell plugin editors where a file lives, and this text matches more than one file (or has unsaved edits). Pick it:'
-    : 'No .tex file in your workspaces matches this text. Save the file, then reopen this view.' +
+    : 'No .tex file in your workspaces matches this text. Save the file and reopen this view, or say where it is.' +
       (problems.length ? ` Some workspaces could not be read: ${problems.join('; ')}` : '')
   els.empty.querySelector('.choices')?.remove()
   const list = document.createElement('div')
   list.className = 'choices'
+  const choose = async (choice) => {
+    if (app.attaching) return
+    list.querySelector('.problem').textContent = ''
+    if (await attach(choice)) void poll()
+  }
   for (const candidate of candidates) {
     const button = document.createElement('button')
     button.textContent = candidate.label
     button.title = candidate.path
-    button.addEventListener('click', async () => {
-      list.remove()
-      if (await attach({ path: candidate.path, workspaceId: candidate.workspaceId })) void poll()
-    })
+    button.addEventListener('click', () => void choose({ path: candidate.path, workspaceId: candidate.workspaceId }))
     list.append(button)
   }
+  const form = document.createElement('form')
+  form.className = 'path'
+  const label = document.createElement('label')
+  label.textContent = candidates.length ? 'Not listed? Paste the full path of the .tex file:' : 'Full path of the .tex file:'
+  const input = document.createElement('input')
+  input.type = 'text'
+  input.spellcheck = false
+  input.autocomplete = 'off'
+  label.append(input)
+  const open = document.createElement('button')
+  open.textContent = 'Open'
+  form.append(label, open)
+  // Not a real submit: the frame's sandbox does not allow forms to be sent.
+  const submit = (event) => {
+    event.preventDefault()
+    if (input.value.trim()) void choose({ path: input.value.trim() })
+  }
+  open.type = 'button'
+  open.addEventListener('click', submit)
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing && !event.ctrlKey && !event.metaKey) submit(event)
+  })
+  const problem = document.createElement('p')
+  problem.className = 'problem'
+  problem.setAttribute('role', 'alert')
+  list.append(form, problem)
   els.empty.append(list)
 }
 
@@ -670,24 +750,36 @@ function decodeInto(text, into, offset) {
   return binary.length
 }
 
+// Part of Orca's 120 calls in 10 seconds is left for everything else the view asks meanwhile.
+const paceChunk = createPacer({ max: 90, perMs: 10_000 })
+const PROGRESS_FROM_CHUNKS = 30
+
 async function loadPdf(rev, chunks, size) {
   app.loadingRev = rev
+  const obsolete = () => app.closed || app.loadingRev !== rev
+  const megabytes = (size / 1024 / 1024).toFixed(0)
   try {
     const bytes = new Uint8Array(size)
     let offset = 0
     for (let index = 0; index < chunks; index += 1) {
-      const { data } = await request('latex.chunk', { sessionId: app.sessionId, rev, index }, 60000)
-      if (app.loadingRev !== rev) return
+      await paceChunk()
+      if (obsolete()) return
+      const { data } = await request('latex.chunk', { sessionId: app.sessionId, rev, index }, 60000, obsolete)
+      if (obsolete()) return
       offset += decodeInto(data, bytes, offset)
+      if (chunks >= PROGRESS_FROM_CHUNKS) setTransfer(`Loading the PDF: ${Math.floor((offset / size) * 100)}% of ${megabytes} MB`)
     }
     app.bytes = bytes.slice()
     await viewer.show(bytes) // pdf.js takes ownership of `bytes`
     app.shownRev = rev
     showBanner('')
   } catch (error) {
-    if (error.code !== 'conflict') showBanner(`Could not load the PDF: ${error.message}`)
+    if (error.code !== 'conflict' && !obsolete()) showBanner(`Could not load the PDF: ${error.message}`)
   } finally {
-    if (app.loadingRev === rev) app.loadingRev = 0
+    if (app.loadingRev === rev) {
+      app.loadingRev = 0
+      setTransfer('')
+    }
   }
 }
 
@@ -865,6 +957,7 @@ async function start() {
     app.doc.onReplace(() => textChanged())
   }
   trackPlace()
+  recallChoice()
   if (await attach()) void poll()
 }
 

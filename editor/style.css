@@ -126,6 +126,11 @@ button.primary svg { fill: currentColor; stroke: none; }
 .empty p { margin: 0; max-width: 340px; }
 .empty .choices { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; width: min(420px, 100%); }
 .empty .choices button { height: auto; min-height: 26px; padding: 4px 10px; justify-content: flex-start; text-align: left; font-family: var(--mono); font-size: 11px; white-space: normal; word-break: break-all; }
+.empty .path { display: flex; align-items: flex-end; gap: 4px; margin-top: 6px; }
+.empty .path label { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; text-align: left; color: var(--muted); }
+.empty .path input { width: 100%; height: 26px; padding: 0 7px; font-family: var(--mono); font-size: 11px; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); }
+.empty .path input:focus { outline: 2px solid var(--orca-ring, var(--primary)); outline-offset: 0; border-color: transparent; }
+.empty .choices .problem { max-width: none; text-align: left; color: var(--danger); word-break: break-word; }
 .banner { position: sticky; top: 0; z-index: 2; margin: 0; padding: 6px 10px; background: color-mix(in srgb, var(--danger) 14%, var(--bg)); border-bottom: 1px solid var(--border); }
 
 /* ---- SyncTeX marks, outline, words */

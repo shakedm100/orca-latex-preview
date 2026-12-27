@@ -10,6 +10,7 @@ import { watch } from 'node:fs'
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { locateChosen } from './chosen.mjs'
 import { compileDocument, GENERATED } from './compile.mjs'
 import { inputsDigest } from './inputs.mjs'
 import { createPreambleCache } from './preamble.mjs'
@@ -676,9 +677,9 @@ export default async function activate(orca) {
     let file
     let workspace
     if (chosen) {
-      file = path.resolve(chosen)
-      if (!file.toLowerCase().endsWith('.tex')) throw coded('invalid_params', 'Pick a .tex file.')
-      workspace = await workspaceFor(file, workspaceId)
+      const found = await locateChosen(chosen, { workspaces: (await workspaces()).all, copy: (remoteOne) => syncRemote(remoteOne, 'tex') })
+      file = found.file
+      workspace = found.workspace ?? (await workspaceFor(file, workspaceId))
     } else {
       const { match, candidates, problems } = await locate(String(text ?? ''))
       if (!match) return { sessionId: null, candidates, problems }
