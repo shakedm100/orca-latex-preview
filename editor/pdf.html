@@ -23,9 +23,11 @@
           <button id="zoomLabel" class="zoom" title="Fit to width (Ctrl+0)">Fit</button>
           <button id="zoomIn" class="icon" title="Zoom in (Ctrl+=)" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg></button>
           <button id="download" class="icon" title="Save PDF as…" aria-label="Save PDF" disabled><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 20h14" /></svg></button>
+          <button id="settingsToggle" class="icon" title="Settings" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 7.1 19.7l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.1 14H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.3 7.1l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 10 3.1V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.8 1.17l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.9 10H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg></button>
           <button id="compile" class="primary" title="Recompile (Ctrl+Enter)" disabled><svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z" /></svg><span>Recompile</span></button>
         </header>
         <div id="outline" class="popover" role="menu" hidden></div>
+        <div id="settings" class="popover settings" role="dialog" aria-label="LaTeX Preview settings" hidden></div>
         <section id="requirements" class="requirements" role="alert" hidden></section>
         <section id="issues" class="issues" hidden></section>
         <div id="findBar" class="findbar" role="search" hidden>

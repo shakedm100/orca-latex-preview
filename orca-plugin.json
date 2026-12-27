@@ -83,6 +83,13 @@
         "default": false
       },
       {
+        "key": "followPdf",
+        "title": "Source follows the PDF",
+        "description": "In Editor | PDF, scrolling the PDF scrolls the source to the same passage. The cursor stays where it is.",
+        "type": "boolean",
+        "default": true
+      },
+      {
         "key": "autoCompile",
         "title": "Compile as you type",
         "description": "Rebuild after each pause in typing and whenever a project file changes on disk. Off means only the Recompile button builds.",

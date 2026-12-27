@@ -82,9 +82,6 @@ body[data-mode='split'] .app { grid-template-columns: var(--split, 50%) 5px minm
 .toolbar > * { flex: none; white-space: nowrap; }
 .toolbar > .status { flex: 0 1 auto; min-width: 7em; }
 .preview { container-type: inline-size; }
-@container (max-width: 520px) { #words { display: none; } }
-@container (max-width: 440px) { #page { display: none; } }
-@container (max-width: 380px) { #compile span { display: none; } }
 .spacer { flex: 1 1 0 !important; }
 .muted { color: var(--muted); }
 #page { font-variant-numeric: tabular-nums; display: inline-flex; align-items: center; gap: 3px; }
@@ -111,6 +108,10 @@ button.chip.error { color: var(--danger); border-color: color-mix(in srgb, var(-
 button.chip.warning { color: var(--warn); }
 svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 button.primary svg { fill: currentColor; stroke: none; }
+/* A narrow pane drops the least needed first. After the rules above, which would win otherwise. */
+@container (max-width: 550px) { #words { display: none; } }
+@container (max-width: 480px) { #page { display: none; } }
+@container (max-width: 420px) { #compile span { display: none; } }
 
 .status { display: inline-flex; align-items: center; gap: 6px; overflow: hidden; text-overflow: ellipsis; }
 .status:empty { display: none; }
@@ -169,6 +170,20 @@ button.primary svg { fill: currentColor; stroke: none; }
 .popover .item { display: block; width: 100%; height: auto; border: 0; border-radius: 0; background: none; text-align: left; padding: 4px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .popover .item:hover, .popover .item:focus-visible { background: var(--accent); outline: none; }
 .popover .item .where { color: var(--muted); font-size: 11px; margin-left: 6px; }
+.settings { padding: 4px 12px 8px; max-height: calc(100% - 44px); }
+.settings h2 { font-size: 11px; font-weight: 600; color: var(--muted); margin: 8px 0 2px; }
+.setting { display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 12px; padding: 5px 0; cursor: pointer; }
+.setting small { grid-column: 1; color: var(--muted); font-size: 11px; line-height: 1.4; }
+/* Drawn here: the system's own box follows the system's theme, not Orca's. */
+.setting input { appearance: none; margin: 0; width: 28px; height: 16px; border-radius: 8px; background: color-mix(in srgb, var(--muted) 45%, transparent); position: relative; cursor: pointer; }
+.setting input::after { content: ''; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; transition: left 0.12s; }
+.setting input:checked { background: var(--primary); }
+.setting input:checked::after { left: 14px; }
+.setting :is(input, select):focus-visible { outline: 2px solid var(--orca-ring, var(--primary)); outline-offset: 1px; }
+.setting select { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); height: 24px; }
+.settings .problem { color: var(--danger); margin: 4px 0; }
+.settings .problem:empty { display: none; }
+.settings .more { color: var(--muted); font-size: 11px; line-height: 1.4; margin: 6px 0 0; padding-top: 6px; border-top: 1px solid var(--border); }
 .popover .empty-note { padding: 8px 10px; color: var(--muted); }
 .preview { position: relative; }
 .toast { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 15; padding: 6px 12px; max-width: calc(100% - 24px); white-space: normal !important; text-align: center; border-radius: var(--radius); background: var(--orca-popover, var(--card)); border: 1px solid var(--border); box-shadow: 0 4px 14px rgba(0,0,0,.25); white-space: nowrap; }

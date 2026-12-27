@@ -5,6 +5,7 @@ window.__pluginStarted = true
 import { createPacer, withRateLimitRetry } from './transfer.js'
 import { createViewer } from './viewer.js'
 import { scrollAnchors } from './scroll-sync.js'
+import { setupSettings } from './settings-panel.js'
 import { cachedFrame, cachedPdf, rememberFrame, rememberPdf } from './preview-cache.js'
 
 const MODE = document.body.dataset.mode // 'pdf' | 'split'
@@ -27,6 +28,8 @@ const els = {
   words: $('words'),
   outlineToggle: $('outlineToggle'),
   outline: $('outline'),
+  settingsToggle: $('settingsToggle'),
+  settings: $('settings'),
   findToggle: $('findToggle'),
   findBar: $('findBar'),
   findInput: $('findInput'),
@@ -114,6 +117,7 @@ const app = {
   userToggledIssues: false,
   editor: null, // CodeMirror controller in split mode
   scrollSync: null,
+  followPdf: true, // the setting: scrolling the PDF scrolls the source
   project: null, // outline, labels, citations... from the worker
   projectKey: null,
   closed: false
@@ -723,6 +727,27 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !els.outline.hidden) closeOutline()
 })
 
+// ------------------------------------------------------------------ settings
+
+setupSettings({
+  toggle: els.settingsToggle,
+  panel: els.settings,
+  settings: orca.settings,
+  split: MODE === 'split',
+  onRebuild: () => void recompile()
+})
+
+async function readFollowPdf() {
+  app.followPdf = (await orca.settings?.get('followPdf').catch(() => true)) !== false
+  if (!app.followPdf) cancelFollow()
+}
+if (MODE === 'split') {
+  void readFollowPdf()
+  orca.settings?.onDidChange?.(({ key }) => {
+    if (key === 'followPdf') void readFollowPdf()
+  })
+}
+
 // ------------------------------------------------------------------ SyncTeX
 
 function toast(message) {
@@ -762,7 +787,7 @@ async function prepareScrollSync(rev) {
 
 function followPdf() {
   const sync = app.scrollSync
-  if (!sync || sync.rev !== app.shownRev || sync.sessionId !== app.sessionId || app.closed) return
+  if (!app.followPdf || !sync || sync.rev !== app.shownRev || sync.sessionId !== app.sessionId || app.closed) return
   sync.pending = !sync.anchors
   if (sync.pending) return
   const target = viewer.sourceAtCenter(sync.anchors)

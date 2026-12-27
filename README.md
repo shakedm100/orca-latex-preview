@@ -47,7 +47,7 @@ Both compile with the TeX installation on your machine.
 
 - **Follow PDF scrolling (SyncTeX).** In Editor | PDF, scroll the PDF to bring the matching
   passage in the open source file to the center of the editor. The cursor and selection stay
-  in place. You can scroll the source independently.
+  in place. You can scroll the source independently, or turn this off from the gear.
 - **Source and PDF jumps (SyncTeX).** In Editor | PDF, double-click a word in the source to show
   its line in the PDF, marked for a moment (Ctrl+Alt+J does the same for the cursor's line).
   Double-click the PDF to put the cursor on the line that produced it. When that line is in
@@ -82,7 +82,8 @@ Both compile with the TeX installation on your machine.
 
 ## Optional GitHub Copilot suggestions
 
-Turn on **GitHub Copilot inline suggestions** in the plugin settings to use your Copilot
+Off by default. Turn on **GitHub Copilot suggestions** from the gear in the toolbar (or in the
+plugin settings) to use your Copilot
 subscription in **Editor | PDF**. This works in writable documents matched to a local workspace.
 It starts GitHub's [Copilot language server](https://github.com/github/copilot-language-server-release)
 from Orca's PATH or an existing [Orca Autocomplete](https://github.com/actus7/orca-autocomplete)
@@ -194,11 +195,17 @@ the system's TeX; the view says so and suggests TinyTeX in your home folder.
 
 ## Settings
 
+The gear in the toolbar turns the everyday ones on and off where you work: following the PDF,
+Copilot suggestions, compiling as you type, the precompiled preamble, latexmk, the engine and
+copying the PDF to an SSH host. All of them are in Orca's Settings, under the plugin. A change in
+either place applies to every open view.
+
 | Setting | Default | |
 | --- | --- | --- |
 | TeX engine | Auto | Auto, pdfLaTeX, XeLaTeX or LuaLaTeX |
 | Use latexmk when installed | on | |
 | GitHub Copilot inline suggestions | off | Share text near the cursor with GitHub for suggestions in the split view |
+| Source follows the PDF | on | In Editor \| PDF, scrolling the PDF scrolls the source |
 | Compile as you type | on | Off means only the Recompile button builds |
 | Delay before compiling | 400 ms | Pause after the last change |
 | Output folder | empty | Relative to the main file; empty uses Orca's cache |
@@ -246,7 +253,7 @@ Linux, macOS and Windows, and builds the test project with TeX Live on Ubuntu.
   precompiled preambles; `requirements.mjs` what to install; `discover.mjs` document, root and
   engine detection; `tools.mjs` executable lookup; `chosen.mjs` paths typed by hand; `remote.mjs` copies of the SSH folders in the settings.
 - `editor/`: the two views. `split.html` and `pdf.html` share `app.js` (document sync and the
-  worker session), `transfer.js` (Orca's rate limit),
+  worker session), `transfer.js` (Orca's rate limit), `settings-panel.js` (the gear),
   `viewer.js` (pdf.js viewer with text selection and find), `source-editor.js` (CodeMirror),
   `latex-tools.js` (hovers, undefined keys, `\end` on Enter, folding) and `completions.js`.
 - Vendored: pdf.js 4.10.38 (Apache-2.0) in `editor/vendor/pdfjs`, and a CodeMirror 6 bundle
