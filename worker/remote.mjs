@@ -229,10 +229,36 @@ export function sshArgs(target, { controlDir = null, platform = process.platform
   if (target.identitiesOnly) args.push('-o', 'IdentitiesOnly=yes')
   if (target.jumpHost) args.push('-J', String(target.jumpHost))
   if (target.proxyCommand) args.push('-o', `ProxyCommand=${target.proxyCommand}`)
+  // A host added by hand is at the address saved with it, as Orca treats it: its alias may be
+  // only a name, with no entry in ~/.ssh/config.
+  if (target.source === 'manual' && target.host && target.configHost && target.configHost !== target.host) {
+    args.push('-o', `Hostname=${String(target.host).replace(/%/g, '%%')}`)
+  }
   const destination = String(target.configHost || target.host || '')
   if (!destination || destination.startsWith('-')) throw new Error(`SSH host "${target.label ?? target.id}" has no address.`)
   args.push('--', destination)
   return args
+}
+
+/** The other saved hosts that log in to `target`'s account: same address, port, user and proxy. */
+export function sameAccount(target, targets) {
+  const key = ({ host, port, username, jumpHost, proxyCommand }) =>
+    JSON.stringify([String(host ?? '').trim().toLowerCase(), Number(port) || 22, username, jumpHost || null, proxyCommand || null])
+  if (!target.host || !target.username) return []
+  return targets.filter((other) => other.id !== target.id && key(other) === key(target))
+}
+
+/**
+ * The first of `targets` whose login works without a prompt; `probe` runs ssh for one. Goes on to
+ * the next only when a login is refused, since a host that is down is down for all. Null: none.
+ */
+export async function chooseLogin(targets, probe) {
+  for (const target of targets) {
+    const { code, stderr } = await probe(target)
+    if (code === 0) return target
+    if (!/Permission denied|Too many authentication failures/i.test(stderr)) return null
+  }
+  return null
 }
 
 // ------------------------------------------------------------------ copying
@@ -341,11 +367,18 @@ function run(command, args, { env, signal, input, timeoutMs = 120_000 } = {}) {
   })
 }
 
+/**
+ * tar unpacking stdin into `localPath`, as its working folder: GNU tar (Git for Windows has it)
+ * reads the backslashes of a Windows path given with -C as escapes.
+ */
+export const extractTar = (localPath, options = {}) =>
+  spawn('tar', ['-xf', '-'], { ...options, cwd: localPath, windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] })
+
 /** `ssh ... remote command | tar -x` into `localPath`. */
 function tarCopy({ ssh, env, remotePath, localPath, scope, signal, exclude }) {
   return new Promise((resolve, reject) => {
     const source = spawn('ssh', [...ssh, tarCommand(remotePath, scope, exclude)], { env, signal, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-    const sink = spawn('tar', ['-xf', '-', '-C', localPath], { env, signal, windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] })
+    const sink = extractTar(localPath, { env, signal })
     let stderr = ''
     const keep = (chunk) => {
       if (stderr.length < 20_000) stderr += chunk
@@ -421,6 +454,7 @@ export function createRemoteMirror({ cacheRoot, log = () => {} }) {
   const noRsync = new Set() // hosts (or 'local') without rsync: use tar
   const unreachable = new Map() // host id -> { at, message }
   const inFlight = new Map() // local path -> promise
+  const logins = new Map() // saved hosts of one account, as JSON -> promise of the one to log in with
 
   async function targetFor(hostId) {
     const id = sshTargetId(hostId)
@@ -434,13 +468,40 @@ export function createRemoteMirror({ cacheRoot, log = () => {} }) {
     return target
   }
 
-  async function connection(hostId) {
-    const target = await targetFor(hostId)
-    await mkdir(controlDir, { recursive: true })
+  async function commandFor(target) {
     const env = { ...process.env }
     const agent = await findAgentSocket(target)
     if (agent) env.SSH_AUTH_SOCK = agent
-    return { target, env, ssh: sshArgs(target, { controlDir }) }
+    return { env, ssh: sshArgs(target, { controlDir }) }
+  }
+
+  /**
+   * The saved host to log in with. Orca can ask for a password and a copy in the background
+   * cannot, so when a host has no key but another saved one for the same account does, use that.
+   */
+  async function loginFor(target) {
+    const others = sameAccount(target, [...targets.values()])
+    if (others.length === 0) return target
+    const key = JSON.stringify([target, ...others])
+    if (!logins.has(key)) {
+      const choice = chooseLogin([target, ...others], async (candidate) => {
+        const { env, ssh } = await commandFor(candidate)
+        return run('ssh', [...ssh, 'exit 0'], { env, timeoutMs: 30_000 })
+      })
+      logins.set(key, choice)
+      const forget = () => logins.delete(key)
+      choice.then((found) => {
+        if (!found) forget()
+        else if (found !== target) log(`logging in to ${target.label || target.host} with the settings of ${found.label || found.configHost}`)
+      }, forget)
+    }
+    return (await logins.get(key)) ?? target
+  }
+
+  async function connection(hostId) {
+    const target = await targetFor(hostId)
+    await mkdir(controlDir, { recursive: true })
+    return { target, ...(await commandFor(await loginFor(target))) }
   }
 
   async function copy({ hostId, remotePath, localPath, scope, signal, exclude }) {

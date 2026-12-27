@@ -143,6 +143,10 @@ async function compileOnce(options, format) {
   if (options.shellEscape) common.push('-shell-escape')
   if (outDir !== dir) common.push(`-output-directory=${outDir}`)
 
+  // MiKTeX takes these as options and ignores the variables; its LuaLaTeX has no such options.
+  const lineOptions =
+    options.tex?.kind === 'miktex' && options.engine !== 'lualatex' ? ['-max-print-line=10000', '-error-line=254', '-half-error-line=238'] : []
+
   const before = (await exists(pdfPath)) ? (await stat(pdfPath)).mtimeMs : 0
   const steps = []
   let toolError = null
@@ -157,7 +161,7 @@ async function compileOnce(options, format) {
     // -g: the plugin builds only when something changed, but latexmk cannot see every change
     // (a file switching to its unsaved copy in the overlay folder looks unchanged to it).
     const rc = latexmkRcArgs({ dir, trustProjectRc: Boolean(options.trustProjectLatexmkrc) })
-    const args = [...rc, flag, '-f', '-g', ...common.filter((arg) => !arg.startsWith('-output-directory'))]
+    const args = [...rc, flag, '-f', '-g', ...common.filter((arg) => !arg.startsWith('-output-directory')), ...lineOptions.map((option) => `-latexoption=${option}`)]
     // latexmk runs this command line for pdfLaTeX, with its own options (%O) and the file (%S).
     if (format) args.push(`-pdflatex="${engineCommand}" -fmt=${format.name} %O %S`)
     if (outDir !== dir) args.push(`-outdir=${outDir}`)
@@ -170,7 +174,7 @@ async function compileOnce(options, format) {
     let bibDone = false
     for (;;) {
       if (options.signal?.aborted) break
-      const result = await run(engineCommand, [...common, ...(format ? [`-fmt=${format.name}`] : []), file], { cwd: dir, env, signal: options.signal })
+      const result = await run(engineCommand, [...common, ...lineOptions, ...(format ? [`-fmt=${format.name}`] : []), file], { cwd: dir, env, signal: options.signal })
       runs += 1
       steps.push({ tool: options.engine, code: result.code, timedOut: result.timedOut })
       if (result.timedOut) {

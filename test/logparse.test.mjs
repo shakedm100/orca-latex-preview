@@ -81,3 +81,11 @@ test('reruns are requested for changed labels and undefined citations', () => {
   assert.ok(needsRerun("Package rerunfilecheck Warning: File `main.out' has changed."))
   assert.ok(!needsRerun('Output written on main.pdf (1 page).'))
 })
+
+test('an error LaTeX has TeX ignore is a warning', () => {
+  const [issue, ...rest] = parseLog('./table.tex:23: ignored error: Infinite glue shrinkage found in box being split')
+  assert.equal(rest.length, 0)
+  assert.equal(issue.severity, 'warning')
+  assert.equal(issue.file, 'table.tex')
+  assert.equal(issue.line, 23)
+})

@@ -82,7 +82,9 @@ export function parseLog(log) {
           break
         }
       }
-      push({ severity: 'error', file: normaliseFile(match[1]), line: Number(match[2]), message })
+      // `ignored error:` is what LaTeX told TeX to pass over (\ignoreprimitiveerror); the PDF is fine.
+      const severity = message.startsWith('ignored error:') ? 'warning' : 'error'
+      push({ severity, file: normaliseFile(match[1]), line: Number(match[2]), message })
       continue
     }
 

@@ -106,7 +106,9 @@ this machine only.
 It connects with your own OpenSSH client (`ssh`, and `rsync` when both machines have it, else
 `tar`), using the host settings Orca saved: a host imported from `~/.ssh/config` is reached by
 its alias. The connection must work without a prompt, through a key without a passphrase or a
-running ssh-agent. The first copy of a large project takes a few seconds.
+running ssh-agent. If Orca asks for a password for a host, but another host saved in Orca reaches
+the same account (same address, port and user) with a key, the plugin logs in with that one.
+The first copy of a large project takes a few seconds.
 
 When Orca runs its own server on the SSH host (an environment, such as one Orca sets up when you
 add the host), that server keeps the workspaces, and plugins are not given them. The plugin then
